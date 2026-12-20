@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `key_t` as an `std::unordered_map` hasher hashed every key to 0, so field caches, method tables and the class registry were single-bucket lists with linear lookups.
+
 ### Added
 
 - `BISON_ENABLE_NET_TRANSPORTS` CMake option (default `ON`, `OFF` under Emscripten): builds bison without the socket, TLS, named-pipe and term transports (and libuv/mbedTLS, the app layer, `bison_abi`, `bison-cli`), keeping the object model, RMI and `memory_transport`. Consumers see `BISON_NO_NET_TRANSPORTS` when off.

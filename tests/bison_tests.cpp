@@ -9,6 +9,7 @@
 #include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // Use the full namespace to avoid ambiguity with POSIX names
@@ -58,6 +59,18 @@ TEST(HashTests, KeyTConstructors) {
   bison_key_t from_string = bison_key_t{std::string{"name"}};
   EXPECT_EQ(from_literal.id, from_cstr.id);
   EXPECT_EQ(from_literal.id, from_string.id);
+}
+
+TEST(HashTests, KeyTHashesTheKeyNotItself) {
+  const bison_key_t hasher;
+  EXPECT_EQ(hasher(bison_key_t{7u}), 7u);
+  EXPECT_NE(hasher("a"_key), hasher("b"_key));
+  // Keys spread over buckets: no bucket holds them all.
+  std::unordered_map<bison_key_t, int, bison_key_t, bison_key_t> map;
+  for (hash_t i = 0; i < 100; ++i)
+    map[bison_key_t{i}] = 0;
+  for (size_t b = 0; b < map.bucket_count(); ++b)
+    EXPECT_LT(map.bucket_size(b), 100u);
 }
 
 TEST(HashTests, KeyTImplicitConversionToHashT) {

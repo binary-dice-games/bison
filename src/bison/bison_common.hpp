@@ -151,8 +151,9 @@ struct _key_t {
   constexpr operator hash_t() const {
     return id;
   }
+  /// Hashes @p k (its own id; the functor's `id` plays no part).
   std::size_t operator()(const struct _key_t& k) const {
-    return id;
+    return k.id;
   }
   bool operator()(const struct _key_t& lhs, const struct _key_t& rhs) const {
     return lhs.id == rhs.id;
