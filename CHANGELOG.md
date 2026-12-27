@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `field_cache` and `dynamic::findField(key, field_cache&)`: repeated reads of one field, present or missing, without a lookup.
 - `BISON_ENABLE_NET_TRANSPORTS` CMake option (default `ON`, `OFF` under Emscripten): builds bison without the socket, TLS, named-pipe and term transports (and libuv/mbedTLS, the app layer, `bison_abi`, `bison-cli`), keeping the object model, RMI and `memory_transport`. Consumers see `BISON_NO_NET_TRANSPORTS` when off.
 - Emscripten builds cap `rmi::server`'s dispatch workers at `server::kMaxEmscriptenDispatchWorkers` (4).
 
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `dynamic` looks up fields 2 to 3 times faster, fills arrays twice as fast and is 24 bytes smaller.
 - `rmi::server::on_after_dispatch` and `rmi::standalone::on_after_dispatch` now take a second `bison::key_t op` argument (the dispatched operation, `OP_DESTROY` for the session-teardown bracket) so overrides can distinguish read-only requests from mutating ones. Overrides must add the parameter.
 
 - Request/response trace lines now omit decoded payloads by default, showing only envelope metadata (operation, session id, object id, method). Pass `--verbose=trace` to `bison-cli`/other server apps, or call `rmi::server::set_trace_payloads(true)`, to restore the full payloads.

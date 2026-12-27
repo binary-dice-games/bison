@@ -175,6 +175,7 @@ When `findField`, `findMethod`, or `findClass` is called, the private helper `re
 Implication:
 
 - First inherited method/field read still does a registry-locked chain walk; subsequent reads are O(1) cache hits.
+- A caller that reads one field of one object repeatedly can keep a `field_cache` and skip the lookup. It holds the field's address, which is stable because `fields_` is a node-based map and named fields are never erased, or the miss together with the object's `missing_revision_`. That counter changes only when a field that a lookup had confirmed missing is created, or when all fields are replaced, so ordinary writes and new fields nobody asked for keep every cache valid. A class that gains a field after an instance looked for it does not affect that instance, with or without a `field_cache`.
 - Instance can override inherited members by writing local entries (an explicit `addMethod()` always inserts an owned entry into that instance's own `methods_`, so it never affects sibling instances or the class prototype).
 
 ## 6. Method Dispatch Model

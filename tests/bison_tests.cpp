@@ -1153,6 +1153,96 @@ TEST(DynamicTests, NumericIndexAfterCachedMissIsFound) {
   EXPECT_EQ(f->as<int32_t>(), 55);
 }
 
+TEST(DynamicTests, ErasedIndexIsNotFoundUntilWrittenAgain) {
+  dynamic obj;
+  const auto idx_key = bdg::bison::key_t{static_cast<hash_t>(3)};
+  obj[3] = int32_t{55};
+  ASSERT_NE(obj.findField(idx_key), nullptr);
+  EXPECT_TRUE(obj.erase(3));
+  EXPECT_EQ(obj.findField(idx_key), nullptr);
+  obj[3] = int32_t{56};
+  ASSERT_NE(obj.findField(idx_key), nullptr);
+  EXPECT_EQ(obj.findField(idx_key)->as<int32_t>(), 56);
+  obj.clear();
+  EXPECT_EQ(obj.findField(idx_key), nullptr);
+}
+
+TEST(DynamicTests, ManyFieldsAndMissesAreAllFoundAgain) {
+  dynamic obj;
+  auto name = [](const char* prefix, int i) { return bdg::bison::key_t{prefix + std::to_string(i)}; };
+  for (int i = 0; i < 500; ++i) {
+    obj[name("f", i)] = int32_t{i};
+    EXPECT_EQ(obj.findField(name("none", i)), nullptr);
+    obj[static_cast<size_t>(i)] = int32_t{-i};
+  }
+  for (int i = 0; i < 500; ++i) {
+    ASSERT_NE(obj.findField(name("f", i)), nullptr) << i;
+    EXPECT_EQ(obj.findField(name("f", i))->as<int32_t>(), i);
+    EXPECT_EQ(obj.findField(name("none", i)), nullptr) << i;
+    EXPECT_EQ(obj[static_cast<size_t>(i)].as<int32_t>(), -i);
+  }
+}
+
+// ── field_cache ──────────────────────────────────────────────────────────────
+
+TEST(FieldCacheTests, SeesTheCurrentValueOfAFoundField) {
+  dynamic obj;
+  obj["x"_key] = int32_t{1};
+  field_cache cache;
+  field* f = obj.findField("x"_key, cache);
+  ASSERT_NE(f, nullptr);
+  EXPECT_EQ(f->as<int32_t>(), 1);
+  obj["x"_key] = int32_t{2};
+  obj["other"_key] = int32_t{3};
+  EXPECT_EQ(obj.findField("x"_key, cache), f);
+  EXPECT_EQ(f->as<int32_t>(), 2);
+}
+
+// Every way a field can come into existence after a cached miss.
+TEST(FieldCacheTests, FindsAFieldCreatedAfterAMiss) {
+  const auto found_after = [](auto&& create) {
+    dynamic obj;
+    field_cache cache;
+    EXPECT_EQ(obj.findField("late"_key, cache), nullptr);
+    obj["other"_key] = int32_t{1};
+    EXPECT_EQ(obj.findField("late"_key, cache), nullptr);
+    create(obj);
+    field* f = obj.findField("late"_key, cache);
+    return f && f->is<int32_t>() && f->as<int32_t>() == 7;
+  };
+  EXPECT_TRUE(found_after([](dynamic& o) { o["late"_key] = int32_t{7}; }));
+  EXPECT_TRUE(found_after([](dynamic& o) { std::as_const(o)["late"_key]; o["late"_key] = int32_t{7}; }));
+  EXPECT_TRUE(found_after([](dynamic& o) { o.as<int32_t>("late"_key) = 7; }));
+  EXPECT_TRUE(found_after([](dynamic& o) { o.addField("late"_key, field{int32_t{7}}); }));
+  EXPECT_TRUE(found_after([](dynamic& o) {
+    o.clear();
+    o["late"_key] = int32_t{7};
+  }));
+  EXPECT_TRUE(found_after([](dynamic& o) {
+    dynamic other;
+    other["late"_key] = int32_t{7};
+    o = std::move(other);
+  }));
+  EXPECT_TRUE(found_after([](dynamic& o) {
+    dynamic other;
+    other["late"_key] = int32_t{7};
+    other.clone_into(o);
+  }));
+}
+
+TEST(FieldCacheTests, ACopyStartsOutEmpty) {
+  dynamic a;
+  dynamic b;
+  a["x"_key] = int32_t{1};
+  b["x"_key] = int32_t{2};
+  field_cache of_a;
+  ASSERT_NE(a.findField("x"_key, of_a), nullptr);
+  field_cache of_b = of_a;
+  EXPECT_EQ(b.findField("x"_key, of_b)->as<int32_t>(), 2);
+  of_a = of_b; // whichever way it is copied
+  EXPECT_EQ(a.findField("x"_key, of_a)->as<int32_t>(), 1);
+}
+
 TEST(DynamicTests, AtAliasesSubscriptOperator) {
   dynamic obj;
   obj["k"_key] = int32_t{5};

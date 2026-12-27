@@ -51,6 +51,27 @@ All `serialize` / `deserialize` overloads and `serializeWithSchema` / `deseriali
 
 `size()` and `clear()` use `lower_bound(0x80000000u)` to separate numeric from named keys in O(log n).
 
+### Field lookup cache: a flat table
+
+`findField()` answers from a per-object table of field addresses and confirmed
+misses. It is a small open-addressing table in one block of memory
+(`detail::field_index`), not an `std::unordered_map`, whose lookups follow
+pointers and which allocates once per field. Array elements are not entered
+when they are written, only when looked up by key. Measured with GCC 13, `-O2`:
+
+| Operation | `unordered_map` | Flat table |
+|---|---|---|
+| `findField`, field present | 22 ns | 6 ns |
+| `findField`, field missing | 15 ns | 7 ns |
+| Append to an array | 106 ns | 49 ns |
+
+### `field_cache`: reads without a lookup
+
+Code that reads the same field of an object over and over keeps a `field_cache`
+beside the object and calls `findField(key, cache)`: a load and a compare. A
+plain cached `field*` cannot remember that an optional field is missing, which
+is the common case in, for example, a UI tree. See `src/bison/DESIGN.md` §5.5.
+
 ### Python and C# bindings: memoized field/method key hashing
 
 In C++, `"name"_key` is a `constexpr` FNV-1a hash computed at compile time. Neither Python nor C# has an equivalent, so every field/method access must hash its name at run time by crossing the FFI boundary into `bison_key()` (`src/bison/bison_c.cpp`) — encoding the string and paying the marshaling cost (ctypes' per-call GIL release/reacquire in Python; a P/Invoke call in C#) each time.

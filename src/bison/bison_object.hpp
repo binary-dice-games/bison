@@ -824,6 +824,141 @@ class method {
   std::vector<std::shared_ptr<const attribute>> attrs_;
 };
 
+namespace detail {
+
+/**
+ * @brief Where an object's fields are: a small open-addressing hash table from
+ *        key to field address, or to "confirmed missing".
+ *
+ * One block of memory for all entries, so an object with a few dozen fields
+ * costs a few allocations, not one per field. Entries are only removed all at
+ * once (`clear()`); `forget()` keeps the key and drops what is known about it.
+ */
+class field_index {
+ public:
+  /// What is known about a key.
+  enum class state : std::uint8_t { unknown, missing, present };
+
+  /// @brief Look up @p key; @p f is set when the result is `state::present`.
+  state find(key_t key, field*& f) const {
+    if (slots_.empty())
+      return state::unknown;
+    const slot& s = slots_[locate(key)];
+    if (s.known == state::present)
+      f = s.address;
+    return s.known;
+  }
+
+  /// @brief Record the address of @p key, or with nullptr that it is missing.
+  /// @return What was known about it before.
+  state set(key_t key, field* f) {
+    if (slots_.empty())
+      slots_.resize(kInitialSlots);
+    std::size_t i = locate(key);
+    if (!slots_[i].used) {
+      if ((size_ + 1) * 4 > slots_.size() * 3) { // at most 3/4 full
+        grow();
+        i = locate(key);
+      }
+      slots_[i].used = true;
+      slots_[i].key = key.id;
+      ++size_;
+    }
+    slot& s = slots_[i];
+    const state before = s.known;
+    s.address = f;
+    s.known = f ? state::present : state::missing;
+    return before;
+  }
+
+  /// @brief Drop the address of @p key; a confirmed miss stays.
+  void forget(key_t key) {
+    if (slots_.empty())
+      return;
+    slot& s = slots_[locate(key)];
+    if (s.known == state::present) {
+      s.address = nullptr;
+      s.known = state::unknown;
+    }
+  }
+
+  void clear() {
+    slots_.clear();
+    size_ = 0;
+  }
+
+ private:
+  struct slot {
+    field* address = nullptr;
+    hash_t key = 0;
+    bool used = false;
+    state known = state::unknown;
+  };
+
+  static constexpr std::size_t kInitialSlots = 8; ///< A power of two, as is every size.
+
+  /// @brief Slot of @p key, or the free one where it belongs.
+  std::size_t locate(key_t key) const {
+    const std::size_t mask = slots_.size() - 1;
+    std::size_t i = key.id & mask; // names are hashes and indices are consecutive already
+    while (slots_[i].used && slots_[i].key != key.id)
+      i = (i + 1) & mask;
+    return i;
+  }
+
+  void grow() {
+    std::vector<slot> old(slots_.size() * 2);
+    old.swap(slots_);
+    for (const slot& s : old)
+      if (s.used)
+        slots_[locate(key_t{s.key})] = s;
+  }
+
+  std::vector<slot> slots_;
+  std::size_t size_ = 0;
+};
+
+} // namespace detail
+
+/**
+ * @brief Remembers where one named field of one object is, or that the object
+ *        has no such field.
+ *
+ * For code that reads the same field of an object over and over: keep one
+ * `field_cache` per field next to the object (usually as a `mutable` member of
+ * a `dynamic` subclass) and read through `dynamic::findField(key_t,
+ * field_cache&)`. A lookup then costs a load and a compare instead of a hash
+ * lookup, for a missing (optional) field as well.
+ *
+ * Never needs to be invalidated by hand: a found field is read through its
+ * address, which is stable, so its current value is always seen; a missing
+ * field is searched again once the object may have gained it.
+ *
+ * Only for named keys: `dynamic::erase()` and `dynamic::clear()` remove
+ * numeric ones. Belongs to one key of one object, so a copied or moved cache
+ * starts out empty.
+ */
+class field_cache {
+ public:
+  field_cache() = default;
+  field_cache(const field_cache&) noexcept {}
+  field_cache& operator=(const field_cache&) noexcept {
+    state_ = 0;
+    return *this;
+  }
+
+ private:
+  friend class dynamic;
+
+  /// `revision` of a missing field, told from an address by the lowest bit.
+  static std::uintptr_t missing(std::uintptr_t revision) {
+    return (revision << 1) | 1u;
+  }
+
+  /// 0 = not looked up; even = the field's address; odd = `missing()`.
+  std::uintptr_t state_ = 0;
+};
+
 /**
  * @brief Runtime dynamic object with named/indexed fields and method dispatch.
  *
@@ -939,7 +1074,7 @@ class dynamic {
       methods_ = std::move(that.methods_);
       userdata_ = std::move(that.userdata_);
       factory_ = std::move(that.factory_);
-      field_lookup_.clear(); // stale pointers; rebuilt lazily
+      reset_field_lookup(); // stale pointers; rebuilt lazily
     }
     return *this;
   }
@@ -962,7 +1097,7 @@ class dynamic {
     dst.methods_ = methods_;
     dst.userdata_ = userdata_;
     dst.factory_ = factory_;
-    dst.field_lookup_.clear();
+    dst.reset_field_lookup();
     for (auto& kv : dst.fields_) {
       if (kv.second.is<dynamic_ptr>()) {
         auto& ptr = kv.second.as<dynamic_ptr>();
@@ -1038,7 +1173,7 @@ class dynamic {
    * @return `true` if the field existed and was erased.
    */
   inline bool erase(size_t pos) {
-    field_lookup_.erase(static_cast<hash_t>(pos));
+    field_lookup_.forget(static_cast<hash_t>(pos));
     return fields_.erase(static_cast<hash_t>(pos)) != 0;
   }
 
@@ -1051,7 +1186,7 @@ class dynamic {
    */
   inline void clear() {
     fields_.erase(fields_.begin(), fields_.lower_bound(key_t{0x80000000u}));
-    field_lookup_.clear(); // numeric pointers now stale; rebuilt lazily
+    reset_field_lookup(); // numeric pointers now stale; rebuilt lazily
   }
 
   /**
@@ -1065,9 +1200,10 @@ class dynamic {
   inline field& operator[](size_t pos) {
     auto key = static_cast<hash_t>(pos);
     auto& v = fields_[key];
-    // Keep the cache correct in case `key` was previously cached as a
-    // confirmed miss by `findField()`.
-    field_lookup_[key] = &v;
+    // Correct a confirmed miss cached by `findField()`. An index is otherwise
+    // left out of the cache: filling an array would grow it for nothing.
+    if (field* known = nullptr; field_lookup_.find(key, known) == detail::field_index::state::missing)
+      remember_field(key, v);
     return v;
   }
 
@@ -1083,9 +1219,10 @@ class dynamic {
   inline const field& operator[](size_t pos) const {
     auto key = static_cast<hash_t>(pos);
     auto& v = fields_[key];
-    // Keep the cache correct in case `key` was previously cached as a
-    // confirmed miss by `findField()`.
-    field_lookup_[key] = &v;
+    // Correct a confirmed miss cached by `findField()`. An index is otherwise
+    // left out of the cache: filling an array would grow it for nothing.
+    if (field* known = nullptr; field_lookup_.find(key, known) == detail::field_index::state::missing)
+      remember_field(key, v);
     return v;
   }
 
@@ -1104,7 +1241,7 @@ class dynamic {
     if (f)
       return *f;
     auto& v = fields_[name];
-    field_lookup_[name] = &v;
+    remember_field(name, v);
     return v;
   }
 
@@ -1124,7 +1261,7 @@ class dynamic {
     if (f)
       return *f;
     auto& v = fields_[name];
-    field_lookup_[name] = &v;
+    remember_field(name, v);
     return v;
   }
 
@@ -1166,7 +1303,7 @@ class dynamic {
     // confirmed miss by `findField()`. Note this intentionally does not
     // search the prototype chain (unlike `operator[](key_t)`) -- it only
     // ever reads/creates the field local to this instance.
-    field_lookup_[name] = &field;
+    remember_field(name, field);
     return field.as<T>();
   }
 
@@ -1186,7 +1323,7 @@ class dynamic {
     auto& field = fields_[name];
     // See the mutable overload's comment: keeps the cache correct in case
     // `name` was previously cached as a confirmed miss by `findField()`.
-    field_lookup_[name] = &field;
+    remember_field(name, field);
     return field.as<T>();
   }
 
@@ -1330,11 +1467,9 @@ class dynamic {
   inline bool addField(key_t name, field value) {
     auto result = fields_.emplace(std::make_pair(name, std::move(value)));
     if (result.second)
-      // Assignment, not emplace: `findField()` may have already cached
-      // `name` as a confirmed miss (nullptr) before this field existed; that
-      // stale entry must be overwritten, not left in place by a no-op
-      // emplace onto an already-present key.
-      field_lookup_[name] = &result.first->second;
+      // `findField()` may have already cached `name` as a confirmed miss
+      // before this field existed.
+      remember_field(name, result.first->second);
     return result.second;
   }
 
@@ -1565,7 +1700,7 @@ class dynamic {
    *
    * Returns a mutable pointer to the field (caching into `fields_` on first
    * inherited hit), or `nullptr` if not found anywhere in the chain. A
-   * confirmed miss is also cached in `field_lookup_` as a `nullptr` entry, so
+   * confirmed miss is also cached in `field_lookup_`, so
    * repeated lookups of a field that genuinely does not exist (e.g. an
    * optional attribute like "visible" that most instances never set) take
    * the O(1) fast path instead of re-walking the prototype chain -- under
@@ -1579,19 +1714,18 @@ class dynamic {
    * @return Pointer to the resolved field, or `nullptr`.
    */
   field* findField(key_t name) const {
-    // O(1): check the pointer cache first (a nullptr entry here is a cached
-    // "confirmed absent", distinct from no entry at all).
+    // O(1): check the pointer cache first (nullptr if confirmed absent).
     {
-      auto it = field_lookup_.find(name);
-      if (it != field_lookup_.end())
-        return it->second;
+      field* known = nullptr;
+      if (field_lookup_.find(name, known) != detail::field_index::state::unknown)
+        return known;
     }
 
     // O(log N): field present locally but not yet in the cache.
     {
       auto it = fields_.find(name);
       if (it != fields_.end()) {
-        field_lookup_.emplace(name, &it->second);
+        field_lookup_.set(name, &it->second);
         return &it->second;
       }
     }
@@ -1640,15 +1774,33 @@ class dynamic {
     // Populate cache from whatever the prototype walk may have inserted.
     auto it = fields_.find(name);
     if (it != fields_.end()) {
-      field_lookup_.emplace(name, &it->second);
+      field_lookup_.set(name, &it->second);
       return &it->second;
     }
     // Confirmed absent anywhere in the chain: cache the miss itself so the
     // next lookup of `name` is O(1) instead of repeating the registry-locked
-    // prototype walk. Assignment (not emplace) so this always wins even if a
-    // stale nullptr entry from an earlier miss is already present.
-    field_lookup_[name] = nullptr;
+    // prototype walk.
+    field_lookup_.set(name, nullptr);
     return nullptr;
+  }
+
+  /**
+   * @brief `findField(name)` through a cache kept by the caller.
+   *
+   * @param name   Hash key to look up; must be a named (not numeric) key.
+   * @param cache  Used for this key of this object only.
+   * @return Pointer to the resolved field, or `nullptr`.
+   */
+  field* findField(key_t name, field_cache& cache) const {
+    static_assert(alignof(field) > 1, "field_cache marks a missing field with an address's lowest bit");
+    const std::uintptr_t missing = field_cache::missing(missing_revision_);
+    if (cache.state_ == missing)
+      return nullptr;
+    if (cache.state_ != 0 && (cache.state_ & 1u) == 0)
+      return reinterpret_cast<field*>(cache.state_);
+    field* found = findField(name);
+    cache.state_ = found ? reinterpret_cast<std::uintptr_t>(found) : field_cache::missing(missing_revision_);
+    return found;
   }
 
   /**
@@ -1808,12 +1960,26 @@ class dynamic {
   ///        instances of the same class are alive at once (e.g. one RMI
   ///        server hosting many client sessions' objects).
   mutable std::unordered_map<key_t, std::shared_ptr<const method>, key_t, key_t> methods_;
-  /// @brief O(1) pointer cache into `fields_`. Entries are lazily populated
-  ///        and invalidated by `erase`/`clear`. Cleared on copy and move so
-  ///        stale pointers from the source object are never reused.
-  mutable std::unordered_map<key_t, field*, key_t, key_t> field_lookup_;
+  /// @brief O(1) pointer cache into `fields_`, filled lazily. Emptied on copy
+  ///        and move so stale pointers from the source object are never reused.
+  mutable detail::field_index field_lookup_;
+  /// @brief Changes whenever a field confirmed missing may have come into
+  ///        existence, so a `field_cache` holding that miss looks again.
+  mutable std::uint32_t missing_revision_ = 0;
   mutable std::shared_ptr<userdata> userdata_;
   factory_fn factory_; // set once by the factory-aware addClass; empty → plain-dynamic fallback
+
+  /// @brief Record that @p name is stored at @p f, replacing a confirmed miss.
+  void remember_field(key_t name, field& f) const {
+    if (field_lookup_.set(name, &f) == detail::field_index::state::missing)
+      ++missing_revision_;
+  }
+
+  /// @brief Forget every resolved address and confirmed miss.
+  void reset_field_lookup() const {
+    field_lookup_.clear();
+    ++missing_revision_;
+  }
 
   /**
    * @brief Resolve and cache the namespace for this instance's class chain.
@@ -1995,7 +2161,7 @@ inline dynamic_ptr dynamic::deserialize_instance(stream_deserializer& in) {
   for (auto& kv : dyn.fields_) {
     instance->fields_[kv.first] = std::move(kv.second);
   }
-  instance->field_lookup_.clear(); // stale pointers; rebuilt lazily
+  instance->reset_field_lookup(); // stale pointers; rebuilt lazily
   return instance;
 }
 
@@ -2144,7 +2310,7 @@ inline dynamic_ptr dynamic::deserialize_instance(buffer_deserializer& in) {
   for (auto& kv : dyn.fields_) {
     instance->fields_[kv.first] = std::move(kv.second);
   }
-  instance->field_lookup_.clear(); // stale pointers; rebuilt lazily
+  instance->reset_field_lookup(); // stale pointers; rebuilt lazily
   return instance;
 }
 
