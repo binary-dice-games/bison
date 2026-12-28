@@ -831,8 +831,8 @@ namespace detail {
  *        key to field address, or to "confirmed missing".
  *
  * One block of memory for all entries, so an object with a few dozen fields
- * costs a few allocations, not one per field. Entries are only removed all at
- * once (`clear()`); `forget()` keeps the key and drops what is known about it.
+ * costs a few allocations, not one per field. `forget()` frees the slot of an
+ * erased field, so an object whose keys come and go does not grow the table.
  */
 class field_index {
  public:
@@ -871,15 +871,31 @@ class field_index {
     return before;
   }
 
-  /// @brief Drop the address of @p key; a confirmed miss stays.
+  /// @brief Remove the entry of @p key if it is present; a confirmed miss
+  ///        stays.
   void forget(key_t key) {
     if (slots_.empty())
       return;
-    slot& s = slots_[locate(key)];
-    if (s.known == state::present) {
-      s.address = nullptr;
-      s.known = state::unknown;
+    std::size_t hole = locate(key);
+    if (slots_[hole].known != state::present)
+      return;
+    // Linear probing without tombstones: move back every later entry of the
+    // run that could no longer be reached past the hole.
+    const std::size_t mask = slots_.size() - 1;
+    for (std::size_t i = (hole + 1) & mask; slots_[i].used; i = (i + 1) & mask) {
+      const std::size_t home = slots_[i].key & mask;
+      if (((i - home) & mask) >= ((i - hole) & mask)) {
+        slots_[hole] = slots_[i];
+        hole = i;
+      }
     }
+    slots_[hole] = slot{};
+    --size_;
+  }
+
+  /// @brief Number of slots allocated; for tests.
+  std::size_t capacity() const {
+    return slots_.size();
   }
 
   void clear() {
