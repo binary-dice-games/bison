@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `dynamic::erase()` left an entry in the object's lookup table for every key erased, so a collection with ever-new keys kept growing.
 - `key_t` as an `std::unordered_map` hasher hashed every key to 0, so field caches, method tables and the class registry were single-bucket lists with linear lookups.
 
 ### Added

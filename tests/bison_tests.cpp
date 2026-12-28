@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <limits>
+#include <map>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
@@ -1184,6 +1185,52 @@ TEST(DynamicTests, ManyFieldsAndMissesAreAllFoundAgain) {
 }
 
 // ── field_cache ──────────────────────────────────────────────────────────────
+
+TEST(FieldIndexTests, ForgetFreesTheSlotAndKeepsTheOthersReachable) {
+  detail::field_index index;
+  std::map<hash_t, field*> expected;
+  std::vector<field> fields(64);
+  std::uint32_t random = 12345;
+  for (int i = 0; i < 20000; ++i) {
+    random = random * 1664525u + 1013904223u;
+    const hash_t key = (random >> 8) % 96; // few values: long probe runs
+    if (expected.count(key) || expected.size() >= 40) {
+      index.forget(bison_key_t{key});
+      expected.erase(key);
+    } else {
+      field* f = &fields[key % fields.size()];
+      index.set(bison_key_t{key}, f);
+      expected[key] = f;
+    }
+    for (hash_t k = 0; k < 96; ++k) {
+      field* found = nullptr;
+      const auto known = index.find(bison_key_t{k}, found);
+      auto it = expected.find(k);
+      ASSERT_EQ(known == detail::field_index::state::present, it != expected.end()) << "step " << i << " key " << k;
+      if (it != expected.end())
+        ASSERT_EQ(found, it->second);
+    }
+  }
+}
+
+TEST(FieldIndexTests, EverNewKeysDoNotGrowTheTable) {
+  detail::field_index index;
+  field f;
+  for (hash_t key = 1; key <= 100000; ++key) {
+    index.set(bison_key_t{key * 2654435761u}, nullptr); // looked for, then created
+    index.set(bison_key_t{key * 2654435761u}, &f);
+    index.forget(bison_key_t{key * 2654435761u});
+  }
+  EXPECT_LE(index.capacity(), 8u);
+}
+
+TEST(FieldIndexTests, ForgetKeepsAConfirmedMiss) {
+  detail::field_index index;
+  index.set("missing"_key, nullptr);
+  index.forget("missing"_key);
+  field* found = nullptr;
+  EXPECT_EQ(index.find("missing"_key, found), detail::field_index::state::missing);
+}
 
 TEST(FieldCacheTests, SeesTheCurrentValueOfAFoundField) {
   dynamic obj;
