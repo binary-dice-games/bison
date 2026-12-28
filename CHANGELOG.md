@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Concurrent lookups through a class prototype in the class registry could corrupt memory.
 - Stopping a profiler capture no longer loses a trace block that was reported as accepted.
 - `named_pipe_client_transport::is_connected()` no longer races with `shutdown()`.
+- `dynamic::erase()` left an entry in the object's lookup table for every key erased, so a collection with ever-new keys kept growing.
 - `key_t` as an `std::unordered_map` hasher hashed every key to 0, so field caches, method tables and the class registry were single-bucket lists with linear lookups.
 
 ### Added
