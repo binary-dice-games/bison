@@ -26,6 +26,7 @@ Source tree:
 - `named_pipe_transport.cpp` — named pipe / Unix domain socket transport
 - `memory_transport.cpp` — in-process memory transport (no I/O, no libuv)
 - `stream_transport.cpp` — wraps an external `std::iostream`
+- `src/rmi/standalone`: a client and its server in one object, joined by a memory transport.
 
 `socket_transport.cpp`, `tls_socket_transport.cpp`, and
 `named_pipe_transport.cpp` share one small platform-facing step: accepted
@@ -161,7 +162,19 @@ Server-side expected operations:
 - per-connection `send/receive/close`
 - `stop()`
 
-The concrete transport type is injected into `Client`/`Server` constructors.
+The concrete transport type is injected into `Client`/`Server` constructors,
+together with a serializer (§6.5). What client and server hand to a transport is
+a `shared::message`: bytes, or the envelope itself. `send_message()` and
+`receive_message()` move messages; by default they forward to the byte
+functions, so a transport that moves bytes implements only those. A transport
+whose two ends share a process returns `true` from `carries_envelopes()` and
+overrides them. Client and server throw `std::invalid_argument` when a
+serializer that produces envelopes meets a transport that cannot carry them.
+
+`client_transport_iface::deliver_to(sink)` lets such a transport call the
+client on the sending thread instead of waking its worker for every response.
+The sink only completes a request or queues an event, so it never runs user
+event handlers.
 
 ### 5.3 Wire Framing
 
@@ -211,7 +224,7 @@ pipes there.
 | TCP socket | `socket_client_transport`, `socket_server_transport` | `uv_tcp_t` |
 | TLS-secured TCP socket | `tls_socket_client_transport`, `tls_socket_server_transport` | `uv_tcp_t` + mbedTLS session (see §3.4) |
 | Named pipe / Unix socket | `named_pipe_client_transport`, `named_pipe_server_transport` | `uv_pipe_t` |
-| In-memory | `memory_server_transport`, `memory_client_transport` | No I/O — shared queue |
+| In-memory | `memory_server_transport`, `memory_client_transport` | No I/O — shared queue of messages; carries envelopes |
 | Stream | `stream_client_transport` | Wraps external `std::iostream` |
 
 ## 6. Protocol Specification
@@ -441,6 +454,21 @@ If `oneway == true`, server executes request but does not send response frame. C
 
 ### 6.5 Serialization Policy and Validation
 
+How an envelope becomes a message is the serializer's decision
+(`src/rmi/shared/serializer.hpp`), not the transport's. Client, server and
+bridge take a `serializer_ptr` after the transport; both ends must use matching
+ones.
+
+- `bison_serializer`, the default, is the wire format described in this section.
+- `null_serializer` passes the envelope on as it is, for two ends in one
+  process. It calls `dynamic::detach_payload()`, which leaves exactly what a
+  round trip through bytes would: no methods, userdata or attributes, nested
+  objects as fresh instances, and nothing shared with the sender. In-process and
+  remote sessions therefore behave the same, and there is one code path for both.
+
+`pack()` runs on the sending thread, because the payload may only be read under
+the locks the sender holds. Received bytes are unpacked by the receiver.
+
 The wire protocol uses a hybrid strategy:
 
 - Protocol envelope: template serialization for strict schema validation,
@@ -604,19 +632,26 @@ Isolation guarantees:
 ### 9.1 Client Side
 
 - Main/user thread invokes API methods.
-- A single worker thread per client owns the receive loop and event dispatch.
+- A single worker thread per client owns the receive loop. With an in-process
+  transport the server's sending thread takes its place (§5.2).
+- A second thread runs event handlers, so that a handler may issue requests and
+  wait for them.
 - Outbound requests are serialized through a thread-safe send path.
-- Pending request map: `requestId -> promise` protected by mutex.
-- Event callbacks are executed serially on that worker thread to preserve ordering.
+- Pending request map: `requestId -> completion`, protected by a lock. A
+  completion is a pair of functions (`proxy_backend::completion`) that runs on
+  the receiving thread; `set()`, `clear()` and `instantiate()` convert the
+  response there instead of starting a thread to wait for it. Completions must
+  not wait for another request.
+- Event callbacks are executed serially on the event thread to preserve ordering.
 
 Flow:
 
 1. API method creates request with new `requestId`.
-2. Promise/future pair registered in pending map (unless oneway).
+2. Completion registered in pending map (unless oneway).
 3. Frame sent over transport.
 4. Worker receives response/event and dispatches:
-   - response -> resolve/reject promise.
-  - event -> invoke the registered handler on the same client worker thread.
+   - response -> run its completion, which resolves or rejects the future.
+   - event -> queue the registered handler for the event thread.
 
 ### 9.2 Server Side
 
@@ -628,8 +663,11 @@ Flow:
   dedicated OS thread per connection. `accept_loop()` assigns each newly
   accepted session to a worker round-robin; each worker owns a
   `bison::synchronized<std::vector<std::shared_ptr<session_slot>>>` and loops
-  over its assigned sessions, calling `receive(frame, kDispatchPollTimeout)`
-  (currently 5ms) on each in turn. This bounds total dispatch threads to pool
+  over its assigned sessions, calling `receive_message(msg, kDispatchPollTimeout)`
+  (currently 5ms) on each in turn. A worker without sessions sleeps until it is
+  given one, and a worker with a single session waits up to
+  `kSoleSessionPollTimeout` (50ms) at a time, so idle workers cost no CPU.
+  `set_max_dispatch_workers()` lowers the pool size for servers with few sessions. This bounds total dispatch threads to pool
   size regardless of session count — the fix for thread-per-session not
   scaling — at the cost of up to `kDispatchPollTimeout × sessions-on-that-worker`
   added worst-case latency for a session waiting behind idle sessions on the
@@ -649,7 +687,23 @@ Flow:
   extending pooling to those would need an async handshake rewrite, out of
   scope here. The dispatch pool captures the session-count win without that
   transport-layer risk.
+- A response is packed while its handler runs, but sent after
+  `on_after_dispatch()` (`context::held_response`), so that a caller who has the
+  answer can rely on the hook having run.
 - Shared registries (class metadata) are read-only after startup or protected by RW lock.
+
+### 9.3 Standalone
+
+`rmi::standalone` is a `client` that owns a `server` with one dispatch worker,
+joined by a `memory_server_transport` and a `null_serializer`. It has no request
+handling of its own. Consequences worth knowing:
+
+- Its hooks are the server's, forwarded; the operations that open and close the
+  session are not reported. `on_session_created()`/`on_session_destroyed()` are
+  the exception: they run on the thread that calls `connect()`/`disconnect()`,
+  without a lock, so that they may issue requests.
+- Nobody waits for a one-way call, so one may still be running when a subclass
+  is destroyed, unless it calls `disconnect()` first.
 
 ## 10. Operation Semantics
 
@@ -763,9 +817,9 @@ Event transport rule:
 Client dispatch rules:
 
 - match `(__objectId, __name)` handler if registered.
-- execute handler on the client worker thread.
-- handler exceptions are caught and logged; they must not crash worker loop.
-- Event callback ordering is guaranteed per client because handlers run serially on a single worker thread.
+- execute handler on the client's event thread.
+- handler exceptions are caught and logged; they must not crash the event loop.
+- Event callback ordering is guaranteed per client because handlers run serially on a single event thread.
 
 ## 12. Reliability and Timeouts
 
@@ -986,6 +1040,6 @@ by design, not a bug.
 ## 17. Resolved Decisions
 
 - `call(oneway=true)` resolves its returned future immediately with an empty dynamic result.
-- Each client uses a single worker thread for inbound event dispatch, guaranteeing callback ordering.
+- Each client uses a single thread for inbound event dispatch, guaranteeing callback ordering.
 - Authentication remains transport-specific in v1.
 - Remote object ids are opaque random values, not incremental counters.

@@ -13,20 +13,24 @@ namespace bdg::bison::rmi::proxy {
 
 /** @copydoc bdg::bison::rmi::proxy::dynamic::clear */
 std::future<bool> dynamic::clear() {
-  auto f = backend_->send_request(shared::constants::OP_CLEAR, object_id_, bison::dynamic{}, false);
-  return std::async(std::launch::async, [f = std::move(f)]() mutable {
-    f.get();
-    return true;
-  });
+  auto promise = std::make_shared<std::promise<bool>>();
+  auto future = promise->get_future();
+  backend_->send_request(
+      shared::constants::OP_CLEAR, object_id_, bison::dynamic{}, resolve_with(promise, [](bison::dynamic) {
+        return true;
+      }));
+  return future;
 }
 
 /** @copydoc bdg::bison::rmi::proxy::dynamic::set */
 std::future<bool> dynamic::set(bison::dynamic fields) {
-  auto f = backend_->send_request(shared::constants::OP_SET, object_id_, std::move(fields), false);
-  return std::async(std::launch::async, [f = std::move(f)]() mutable {
-    f.get();
-    return true;
-  });
+  auto promise = std::make_shared<std::promise<bool>>();
+  auto future = promise->get_future();
+  backend_->send_request(
+      shared::constants::OP_SET, object_id_, std::move(fields), resolve_with(promise, [](bison::dynamic) {
+        return true;
+      }));
+  return future;
 }
 
 /** @copydoc bdg::bison::rmi::proxy::dynamic::get() */

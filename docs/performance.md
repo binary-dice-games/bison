@@ -165,6 +165,22 @@ transport-specific code. See `src/rmi/DESIGN.md` §9.2 for the design
 rationale, including why a further libuv I/O-loop-level pooling pass (the
 per-connection `uv_loop_t`/thread pair) was scoped out.
 
+### RMI: serializers and in-process sessions
+
+Client and server take a serializer next to the transport (`src/rmi/DESIGN.md`
+section 6.5). With `null_serializer` on both ends of a `memory_server_transport`
+messages are handed over as objects. Times for one client and server in one
+process, 4 cores, RelWithDebInfo:
+
+| | Before | Default serializer | `null_serializer` |
+|---|---|---|---|
+| `call()`, small arguments, round trip | 67 us | 70 us | 36 us |
+| `set()`, round trip | 85 us | 69 us | 32 us |
+| 1 MiB string, there and back | 4,580 us | 4,220 us | 240 us |
+
+`set()`, `clear()` and `instantiate()` no longer start a thread per request, and
+dispatch workers without a session no longer wake up every 5 ms.
+
 ### Wire format: varint length prefixes
 
 Every string/vector/Standard-Format field count was previously written as a

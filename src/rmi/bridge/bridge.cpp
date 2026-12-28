@@ -30,8 +30,9 @@ class bridge_upstream_transport : public transport::client_transport_iface {
  public:
   bridge_upstream_transport(
       std::unique_ptr<transport::client_transport_iface> inner,
+      shared::serializer_ptr serializer,
       std::function<void(const shared::envelope&)> event_handler)
-      : inner_(std::move(inner)), event_handler_(std::move(event_handler)) {}
+      : inner_(std::move(inner)), serializer_(std::move(serializer)), event_handler_(std::move(event_handler)) {}
 
   void open(bison::dynamic params) override {
     inner_->open(std::move(params));
@@ -49,30 +50,43 @@ class bridge_upstream_transport : public transport::client_transport_iface {
   }
 
   bool receive(bison::buffer& frame, std::chrono::milliseconds timeout) override {
+    return inner_->receive(frame, timeout);
+  }
+  void send_message(shared::message msg) override {
+    inner_->send_message(std::move(msg));
+  }
+  bool carries_envelopes() const override {
+    return inner_->carries_envelopes();
+  }
+
+  bool receive_message(shared::message& msg, std::chrono::milliseconds timeout) override {
     auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true) {
       auto now = std::chrono::steady_clock::now();
       if (now >= deadline)
         return false;
       auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-      if (!inner_->receive(frame, remaining))
+      if (!inner_->receive_message(msg, remaining))
         return false;
+      shared::envelope env;
       try {
-        auto env = shared::envelope::decode(frame);
-        if (static_cast<bison::hash_t>(env.kind) == static_cast<bison::hash_t>(KIND_EVENT)) {
-          if (event_handler_)
-            event_handler_(env);
-          continue; // Don't expose event frames to rmi::client.
-        }
+        env = shared::to_envelope(*serializer_, std::move(msg));
       } catch (...) {
-        // Decoding failed; pass the raw frame through unchanged.
+        msg = bison::buffer{}; // the client reports it as undecodable
+        return true;
       }
-      return true;
+      if (env.kind != KIND_EVENT) {
+        msg = std::move(env); // unpacked once, here
+        return true;
+      }
+      if (event_handler_)
+        event_handler_(env); // never exposed to rmi::client
     }
   }
 
  private:
   std::unique_ptr<transport::client_transport_iface> inner_;
+  shared::serializer_ptr serializer_;
   std::function<void(const shared::envelope&)> event_handler_;
 };
 
@@ -81,23 +95,31 @@ class bridge_upstream_transport : public transport::client_transport_iface {
 bridge::bridge(
     transport::server_transport_iface& downstream_transport,
     std::unique_ptr<transport::client_transport_iface> upstream_transport,
-    bison::dynamic upstream_params)
-    : server(downstream_transport),
+    bison::dynamic upstream_params,
+    shared::serializer_ptr downstream_serializer,
+    shared::serializer_ptr upstream_serializer)
+    : server(downstream_transport, std::move(downstream_serializer)),
       upstream_client_(
           std::make_unique<bridge_upstream_transport>(
               std::move(upstream_transport),
-              [this](const shared::envelope& env) { route_event(env); })),
+              upstream_serializer,
+              [this](const shared::envelope& env) { route_event(env); }),
+          upstream_serializer),
       upstream_params_(std::move(upstream_params)) {}
 
 bridge::bridge(
     std::unique_ptr<transport::server_transport_iface> downstream_transport,
     std::unique_ptr<transport::client_transport_iface> upstream_transport,
-    bison::dynamic upstream_params)
-    : server(std::move(downstream_transport)),
+    bison::dynamic upstream_params,
+    shared::serializer_ptr downstream_serializer,
+    shared::serializer_ptr upstream_serializer)
+    : server(std::move(downstream_transport), std::move(downstream_serializer)),
       upstream_client_(
           std::make_unique<bridge_upstream_transport>(
               std::move(upstream_transport),
-              [this](const shared::envelope& env) { route_event(env); })),
+              upstream_serializer,
+              [this](const shared::envelope& env) { route_event(env); }),
+          upstream_serializer),
       upstream_params_(std::move(upstream_params)) {}
 
 bridge::~bridge() {

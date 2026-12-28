@@ -145,6 +145,7 @@ set_property(TARGET bison PROPERTY POSITION_INDEPENDENT_CODE ON)
 # ─── RMI framework sources ────────────────────────────────────────────────────
 target_sources(bison PRIVATE
   src/rmi/shared/ids.cpp  src/rmi/shared/envelope.cpp
+  src/rmi/shared/serializer.cpp
   src/rmi/transport/memory_transport.cpp
   src/rmi/transport/stream_transport.cpp
   src/rmi/bridge/bridge.cpp

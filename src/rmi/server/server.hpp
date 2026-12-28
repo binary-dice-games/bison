@@ -59,19 +59,26 @@ class server {
 
   /**
    * @brief Construct a server that takes ownership of @p transport.
-   * @param transport Owned transport implementation.
+   * @param transport  Owned transport implementation.
+   * @param serializer How messages are represented; must match the clients'.
    */
-  explicit server(std::unique_ptr<transport::server_transport_iface> transport)
-      : transport_(transport.release(), transport_deleter{true}) {}
+  explicit server(
+      std::unique_ptr<transport::server_transport_iface> transport,
+      shared::serializer_ptr serializer = shared::default_serializer())
+      : transport_(transport.release(), transport_deleter{true}), serializer_(std::move(serializer)) {}
 
   /**
    * @brief Construct a server that borrows an externally-owned transport.
    *
    * The caller must ensure @p transport outlives the server.
    *
-   * @param transport Transport implementation owned by the caller.
+   * @param transport  Transport implementation owned by the caller.
+   * @param serializer How messages are represented; must match the clients'.
    */
-  explicit server(transport::server_transport_iface& transport) : transport_(&transport, transport_deleter{false}) {}
+  explicit server(
+      transport::server_transport_iface& transport,
+      shared::serializer_ptr serializer = shared::default_serializer())
+      : transport_(&transport, transport_deleter{false}), serializer_(std::move(serializer)) {}
 
   /**
    * @brief Convenience constructor for ownable concrete transport types.
@@ -87,7 +94,8 @@ class server {
           std::is_base_of_v<transport::server_transport_iface, std::decay_t<TTransport>> &&
               !std::is_lvalue_reference_v<TTransport>,
           int> = 0>
-  explicit server(TTransport&& transport) : server(std::make_unique<std::decay_t<TTransport>>(std::move(transport))) {}
+  explicit server(TTransport&& transport, shared::serializer_ptr serializer = shared::default_serializer())
+      : server(std::make_unique<std::decay_t<TTransport>>(std::move(transport)), std::move(serializer)) {}
 
   /**
    * @brief Convenience constructor for borrowable concrete transport types.
@@ -100,7 +108,8 @@ class server {
   template <
       typename TTransport,
       std::enable_if_t<std::is_base_of_v<transport::server_transport_iface, std::decay_t<TTransport>>, int> = 0>
-  explicit server(TTransport& transport) : server(static_cast<transport::server_transport_iface&>(transport)) {}
+  explicit server(TTransport& transport, shared::serializer_ptr serializer = shared::default_serializer())
+      : server(static_cast<transport::server_transport_iface&>(transport), std::move(serializer)) {}
 
   server(const server&) = delete;
   server& operator=(const server&) = delete;
@@ -124,6 +133,17 @@ class server {
    *                     connections.
    */
   void listen(bison::dynamic params = bison::dynamic{}, auth_module_ptr auth_module = nullptr);
+
+  /**
+   * @brief Limit the dispatch worker threads `listen()` starts; `0` (the
+   *        default) means one per hardware thread.
+   *
+   * Sessions are spread over the workers, so more workers than sessions only
+   * cost memory. Call before `listen()`.
+   */
+  void set_max_dispatch_workers(size_t count) {
+    max_dispatch_workers_ = count;
+  }
 
   /** @brief Stop accept loop, close active workers, and release resources. */
   void stop();
@@ -441,7 +461,8 @@ class server {
    *
    * Guaranteed to be called exactly once per `on_before_dispatch` call.
    * Must not throw -- override to release resources acquired in
-   * `on_before_dispatch`.
+   * `on_before_dispatch`. The response is sent after this returns, so whoever
+   * receives it can rely on the hook having run.
    *
    * @param ctx Session context for the request, or being torn down.
    * @param op  The request's operation (`OP_GET`, `OP_SET`, `OP_CALL`, ...)
@@ -527,9 +548,12 @@ class server {
   void accept_loop();
   void start_session(std::unique_ptr<transport::server_connection_iface> conn, size_t worker_index);
   void dispatch_worker(size_t worker_index);
-  void service_session(session_slot& slot);
+  void service_session(session_slot& slot, std::chrono::milliseconds timeout);
   void teardown_session(session_slot& slot);
   void join_workers();
+
+  /// Send a response, or keep it for after on_after_dispatch().
+  static void respond(context& ctx, transport::server_connection_iface& conn, shared::message msg);
 
   void handle_request(context& ctx, const shared::envelope& env, transport::server_connection_iface& conn);
 
@@ -574,6 +598,7 @@ class server {
     }
   };
   std::unique_ptr<transport::server_transport_iface, transport_deleter> transport_;
+  shared::serializer_ptr serializer_;
 
   std::thread accept_thread_;
   std::atomic<bool> running_{false};
@@ -634,6 +659,12 @@ class server {
    */
   static constexpr std::chrono::milliseconds kDispatchPollTimeout{5};
 
+  /// Poll timeout of a worker that has one session only. Also the longest a
+  /// second session waits for its first turn, and what stop() waits at most.
+  static constexpr std::chrono::milliseconds kSoleSessionPollTimeout{50};
+
+  /// See `set_max_dispatch_workers()`.
+  size_t max_dispatch_workers_ = 0;
   std::vector<std::unique_ptr<dispatch_worker_state>> dispatch_workers_;
 
   bison::synchronized<std::unordered_map<bison::hash_t, context_holder>> session_contexts_;

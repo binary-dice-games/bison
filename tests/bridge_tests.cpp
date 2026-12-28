@@ -28,7 +28,8 @@ static void clearClassRegistry() {
 // Test fixture: one upstream server + one bridge + convenience client factory
 // ─────────────────────────────────────────────────────────────────────────────
 
-class BridgeTest : public ::testing::Test {
+/// Every test runs with both built-in serializers, on both sides of the bridge.
+class BridgeTest : public ::testing::TestWithParam<serializer_ptr> {
  protected:
   // Upstream (the "wish server" side).
   memory_server_transport upstream_transport_;
@@ -43,13 +44,17 @@ class BridgeTest : public ::testing::Test {
     register_all_schemas();
 
     // Start the upstream server.
-    upstream_srv_ = std::make_unique<server>(upstream_transport_);
+    upstream_srv_ = std::make_unique<server>(upstream_transport_, GetParam());
     upstream_srv_->listen();
 
     // Construct the bridge: upstream transport connects to upstream_transport_,
     // downstream clients connect via downstream_transport_.
     br_ = std::make_unique<bridge>(
-        downstream_transport_, std::make_unique<memory_client_transport>(upstream_transport_.connect()));
+        downstream_transport_,
+        std::make_unique<memory_client_transport>(upstream_transport_.connect()),
+        dynamic{},
+        GetParam(),
+        GetParam());
     br_->start();
   }
 
@@ -61,7 +66,7 @@ class BridgeTest : public ::testing::Test {
   }
 
   client make_client() {
-    return client{downstream_transport_.connect()};
+    return client{downstream_transport_.connect(), GetParam()};
   }
 };
 
@@ -69,13 +74,19 @@ class BridgeTest : public ::testing::Test {
 // 1. Connect / disconnect
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(BridgeTest, DownstreamClientConnectsAndDisconnects) {
+INSTANTIATE_TEST_SUITE_P(
+    Serializers,
+    BridgeTest,
+    ::testing::Values(default_serializer(), std::make_shared<null_serializer>()),
+    [](const auto& info) { return info.param->in_process_only() ? "Null" : "Bison"; });
+
+TEST_P(BridgeTest, DownstreamClientConnectsAndDisconnects) {
   auto c = make_client();
   EXPECT_NO_THROW(c.connect());
   EXPECT_NO_THROW(c.disconnect());
 }
 
-TEST_F(BridgeTest, TwoClientsConnectAndDisconnect) {
+TEST_P(BridgeTest, TwoClientsConnectAndDisconnect) {
   auto c1 = make_client();
   auto c2 = make_client();
   c1.connect();
@@ -88,7 +99,7 @@ TEST_F(BridgeTest, TwoClientsConnectAndDisconnect) {
 // 2. Object instantiation forwarded to upstream
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(BridgeTest, InstantiateCreatesObjectOnUpstream) {
+TEST_P(BridgeTest, InstantiateCreatesObjectOnUpstream) {
   auto proto = dynamic_ptr{"Box"_key, {{"w"_key, int32_t{0}}}};
   dynamic::addClass(0U, proto, 0U);
 
@@ -117,7 +128,7 @@ TEST_F(BridgeTest, InstantiateCreatesObjectOnUpstream) {
   c.disconnect();
 }
 
-TEST_F(BridgeTest, DestroyRemovesObjectFromUpstream) {
+TEST_P(BridgeTest, DestroyRemovesObjectFromUpstream) {
   auto proto = dynamic_ptr{"Box"_key, {{"w"_key, int32_t{0}}}};
   dynamic::addClass(0U, proto, 0U);
 
@@ -144,7 +155,7 @@ TEST_F(BridgeTest, DestroyRemovesObjectFromUpstream) {
 // 3. SET / GET forwarded
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(BridgeTest, SetAndGetForwardedToUpstream) {
+TEST_P(BridgeTest, SetAndGetForwardedToUpstream) {
   auto proto = dynamic_ptr{"Counter"_key, {{"n"_key, int32_t{0}}}};
   dynamic::addClass(0U, proto, 0U);
 
@@ -168,7 +179,7 @@ TEST_F(BridgeTest, SetAndGetForwardedToUpstream) {
 // 4. Method call forwarded via CALL_FALLBACK
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(BridgeTest, MethodCallForwardedToUpstream) {
+TEST_P(BridgeTest, MethodCallForwardedToUpstream) {
   auto proto = dynamic_ptr{"Adder"_key, {{"val"_key, int32_t{0}}}};
   proto->addMethod("add"_key, method{[](dynamic& self, const dynamic& p) {
                      int32_t x = self["val"_key];
@@ -205,7 +216,7 @@ TEST_F(BridgeTest, MethodCallForwardedToUpstream) {
 // 5. Events routed from upstream to the correct downstream client
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(BridgeTest, EventRoutedToCorrectClient) {
+TEST_P(BridgeTest, EventRoutedToCorrectClient) {
   // A class whose "fire" method emits an event back to the caller's session.
   auto proto = dynamic_ptr{"Emitter"_key, {}};
   proto->addMethod("fire"_key, method{[](dynamic& self, const dynamic& /*p*/) {
@@ -292,7 +303,7 @@ class self_owned_object_bridge : public bridge {
 };
 } // namespace
 
-TEST_F(BridgeTest, EventForBridgeOwnedObjectDispatchesToBridgeUpstreamClient) {
+TEST_P(BridgeTest, EventForBridgeOwnedObjectDispatchesToBridgeUpstreamClient) {
   auto proto = dynamic_ptr{"Emitter"_key, {}};
   proto->addMethod("fire"_key, method{[](dynamic& self, const dynamic& /*p*/) {
                      struct emit_ud : userdata {
@@ -313,7 +324,11 @@ TEST_F(BridgeTest, EventForBridgeOwnedObjectDispatchesToBridgeUpstreamClient) {
   // applies), connected to the same upstream/downstream transports.
   br_->stop();
   br_ = std::make_unique<self_owned_object_bridge>(
-      downstream_transport_, std::make_unique<memory_client_transport>(upstream_transport_.connect()));
+      downstream_transport_,
+      std::make_unique<memory_client_transport>(upstream_transport_.connect()),
+      dynamic{},
+      GetParam(),
+      GetParam());
   br_->start();
   auto& self_bridge = static_cast<self_owned_object_bridge&>(*br_);
 
@@ -355,7 +370,7 @@ TEST_F(BridgeTest, EventForBridgeOwnedObjectDispatchesToBridgeUpstreamClient) {
 //    any downstream client with no validation at all.
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(BridgeTest, ObjectIdsAreRoutingTagsNotCapabilities) {
+TEST_P(BridgeTest, ObjectIdsAreRoutingTagsNotCapabilities) {
   auto proto = dynamic_ptr{"Widget"_key, {{"x"_key, int32_t{0}}}};
   dynamic::addClass(0U, proto, 0U);
 
@@ -385,7 +400,7 @@ TEST_F(BridgeTest, ObjectIdsAreRoutingTagsNotCapabilities) {
 // 7. OP_CLEAR re-installs the forwarding proxy
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(BridgeTest, ClearAndSubsequentSetGetWork) {
+TEST_P(BridgeTest, ClearAndSubsequentSetGetWork) {
   auto proto = dynamic_ptr{"Box"_key, {{"w"_key, int32_t{0}}}};
   dynamic::addClass(0U, proto, 0U);
 
@@ -416,7 +431,7 @@ TEST_F(BridgeTest, ClearAndSubsequentSetGetWork) {
 // 8. Session teardown destroys all upstream objects
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(BridgeTest, DisconnectDestroysUpstreamObjects) {
+TEST_P(BridgeTest, DisconnectDestroysUpstreamObjects) {
   std::atomic<int> destruct_count{0};
   auto proto = dynamic_ptr{"Tracked"_key, {}};
   proto->addMethod(HOOK_DESTRUCT, method{[&destruct_count](dynamic& /*self*/, const dynamic&) {
@@ -472,7 +487,7 @@ class context_exposing_server : public server {
 };
 } // namespace
 
-TEST_F(BridgeTest, DisconnectDestroysObjectsCreatedIndirectlyByAMethodCall) {
+TEST_P(BridgeTest, DisconnectDestroysObjectsCreatedIndirectlyByAMethodCall) {
   std::atomic<int> child_destruct_count{0};
 
   auto child_proto = dynamic_ptr{"Child"_key, {}};
@@ -500,10 +515,14 @@ TEST_F(BridgeTest, DisconnectDestroysObjectsCreatedIndirectlyByAMethodCall) {
   // point at it -- mirrors how test 5b swaps br_ for a subclassed bridge.
   br_->stop();
   upstream_srv_->stop();
-  upstream_srv_ = std::make_unique<context_exposing_server>(upstream_transport_);
+  upstream_srv_ = std::make_unique<context_exposing_server>(upstream_transport_, GetParam());
   upstream_srv_->listen();
   br_ = std::make_unique<bridge>(
-      downstream_transport_, std::make_unique<memory_client_transport>(upstream_transport_.connect()));
+      downstream_transport_,
+      std::make_unique<memory_client_transport>(upstream_transport_.connect()),
+      dynamic{},
+      GetParam(),
+      GetParam());
   br_->start();
 
   auto c = make_client();

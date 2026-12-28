@@ -13,9 +13,12 @@
 #pragma once
 
 #include "src/bison/bison.hpp"
+#include "src/rmi/shared/serializer.hpp"
 
 #include <chrono>
+#include <functional>
 #include <memory>
+#include <variant>
 
 namespace bdg::bison::rmi::transport {
 
@@ -55,6 +58,44 @@ struct client_transport_iface {
    * @return `true` when a frame was received; otherwise `false`.
    */
   virtual bool receive(bison::buffer& frame, std::chrono::milliseconds timeout) = 0;
+
+  /**
+   * @brief Send one message. A transport that `carries_envelopes()` overrides
+   *        this; the others take bytes only.
+   * @throws std::bad_variant_access when @p msg is not bytes.
+   */
+  virtual void send_message(shared::message msg) {
+    send(std::get<bison::buffer>(std::move(msg)));
+  }
+
+  /**
+   * @brief Receive one message; counterpart of `send_message()`.
+   * @return `true` when a message was received; `false` on timeout.
+   */
+  virtual bool receive_message(shared::message& msg, std::chrono::milliseconds timeout) {
+    bison::buffer frame;
+    if (!receive(frame, timeout))
+      return false;
+    msg = std::move(frame);
+    return true;
+  }
+
+  /** @brief Whether messages may be envelopes, not only bytes. */
+  virtual bool carries_envelopes() const {
+    return false;
+  }
+
+  /**
+   * @brief Ask for envelopes to be handed to @p sink on the sending thread
+   *        instead of being queued for `receive_message()`.
+   *
+   * Only an in-process transport can do this. @p sink must not block and is
+   * not called any more once `shutdown()` has returned. Bytes are still queued:
+   * unpacking them is not work for the sender, which may hold a session lock.
+   */
+  virtual void deliver_to(std::function<void(shared::envelope)> sink) {
+    (void)sink;
+  }
 
   /** @brief Shutdown and close the transport channel. */
   virtual void shutdown() = 0;
@@ -96,6 +137,27 @@ struct server_connection_iface {
    */
   virtual bool receive(bison::buffer& frame, std::chrono::milliseconds timeout) = 0;
 
+  /**
+   * @brief Send one message. A transport that `carries_envelopes()` overrides
+   *        this; the others take bytes only.
+   * @throws std::bad_variant_access when @p msg is not bytes.
+   */
+  virtual void send_message(shared::message msg) {
+    send(std::get<bison::buffer>(std::move(msg)));
+  }
+
+  /**
+   * @brief Receive one message; counterpart of `send_message()`.
+   * @return `true` when a message was received; `false` on timeout.
+   */
+  virtual bool receive_message(shared::message& msg, std::chrono::milliseconds timeout) {
+    bison::buffer frame;
+    if (!receive(frame, timeout))
+      return false;
+    msg = std::move(frame);
+    return true;
+  }
+
   /** @brief Close this connection. */
   virtual void close() = 0;
 
@@ -133,6 +195,11 @@ struct server_transport_iface {
    * @return A live connection on success, or `nullptr` on timeout.
    */
   virtual std::unique_ptr<server_connection_iface> accept(std::chrono::milliseconds timeout) = 0;
+
+  /** @brief Whether messages may be envelopes, not only bytes. */
+  virtual bool carries_envelopes() const {
+    return false;
+  }
 
   /** @brief Stop the listener and close all pending accept operations. */
   virtual void stop() = 0;

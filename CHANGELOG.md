@@ -9,10 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Concurrent lookups through a class prototype in the class registry could corrupt memory.
+- Stopping a profiler capture no longer loses a trace block that was reported as accepted.
+- `named_pipe_client_transport::is_connected()` no longer races with `shutdown()`.
 - `key_t` as an `std::unordered_map` hasher hashed every key to 0, so field caches, method tables and the class registry were single-bucket lists with linear lookups.
 
 ### Added
 
+- `rmi::client`, `rmi::server` and `rmi::bridge` take an optional serializer after the transport (`rmi::shared::serializer_iface`). The default is the wire format used so far; `rmi::shared::null_serializer` skips encoding between ends of a memory transport.
+- `dynamic::detach_payload()`: turns an object into what a serialization round trip would return.
+- `rmi::server::set_max_dispatch_workers()`.
 - `field_cache` and `dynamic::findField(key, field_cache&)`: repeated reads of one field, present or missing, without a lookup.
 - `BISON_ENABLE_NET_TRANSPORTS` CMake option (default `ON`, `OFF` under Emscripten): builds bison without the socket, TLS, named-pipe and term transports (and libuv/mbedTLS, the app layer, `bison_abi`, `bison-cli`), keeping the object model, RMI and `memory_transport`. Consumers see `BISON_NO_NET_TRANSPORTS` when off.
 - Emscripten builds cap `rmi::server`'s dispatch workers at `server::kMaxEmscriptenDispatchWorkers` (4).
@@ -30,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `rmi::standalone` is now an `rmi::client` with a private server. Event handlers run on the client's event thread, after the raising call may have returned, and may issue requests and wait for them. `session_context()` returns a `server::context_holder`.
+- `rmi::client::on_instantiate()` runs on the thread that receives the response and must not wait for another request.
+- Idle `rmi::server` dispatch workers sleep instead of polling.
+- `rmi::server` sends a response after `on_after_dispatch()`, not before.
 - `dynamic` looks up fields 2 to 3 times faster, fills arrays twice as fast and is 24 bytes smaller.
 - `rmi::server::on_after_dispatch` and `rmi::standalone::on_after_dispatch` now take a second `bison::key_t op` argument (the dispatched operation, `OP_DESTROY` for the session-teardown bracket) so overrides can distinguish read-only requests from mutating ones. Overrides must add the parameter.
 

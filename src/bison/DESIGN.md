@@ -116,6 +116,12 @@ explicitly clones any `dynamic_ptr`-valued field via `clone_ptr()` instead of
 letting the plain copy alias it. Move construction/assignment are unaffected
 (they transfer ownership, not copy it) and are not a source of aliasing.
 
+`detach_payload()` ends aliasing for a whole tree in place: it leaves what
+`deserialize(serialize())` would return, without producing the bytes. RMI's
+`null_serializer` depends on that equality, so a change to what serialization
+keeps or drops must be made in both. Nodes that nobody else refers to are
+reused; shared ones are copied.
+
 ## 5. Class Registry and Inheritance
 
 ### 5.1 Namespace Registry (Multipleton)
@@ -349,7 +355,9 @@ Bridge behavior in bison_c.cpp:
 
 Thread-safe:
 
-- Global class registry read/write synchronization through shared_mutex
+- Global class registry read/write synchronization through shared_mutex. Lookups
+  hold it shared, so they may only read the prototypes: `parent_key()` reads the
+  parent class without touching a prototype's lookup index.
 
 Not thread-safe by default:
 

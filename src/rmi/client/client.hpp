@@ -17,6 +17,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -65,9 +66,13 @@ class client : public proxy_backend {
  public:
   /**
    * @brief Construct a client that takes ownership of @p transport.
-   * @param transport Transport implementation to use.
+   * @param transport  Transport implementation to use.
+   * @param serializer How messages are represented; must match the server's.
    */
-  explicit client(std::unique_ptr<transport::client_transport_iface> transport) : transport_(std::move(transport)) {}
+  explicit client(
+      std::unique_ptr<transport::client_transport_iface> transport,
+      shared::serializer_ptr serializer = shared::default_serializer())
+      : transport_(std::move(transport)), serializer_(std::move(serializer)) {}
 
   /**
    * @brief Convenience constructor for concrete transport types.
@@ -81,8 +86,9 @@ class client : public proxy_backend {
   template <
       typename TTransport,
       std::enable_if_t<std::is_base_of_v<transport::client_transport_iface, std::decay_t<TTransport>>, int> = 0>
-  explicit client(TTransport&& transport)
-      : client(std::make_unique<std::decay_t<TTransport>>(std::forward<TTransport>(transport))) {}
+  explicit client(TTransport&& transport, shared::serializer_ptr serializer = shared::default_serializer())
+      : client(std::make_unique<std::decay_t<TTransport>>(std::forward<TTransport>(transport)), std::move(serializer)) {
+  }
 
   client(const client&) = delete;
   client& operator=(const client&) = delete;
@@ -103,8 +109,10 @@ class client : public proxy_backend {
    * @brief Called inside the `instantiate()` continuation after the proxy is
    *        created but before the future is resolved for the caller.
    *
-   * Fires in the detached async thread that resolves the `instantiate()`
-   * future.  Override to track live remote objects or register event handlers.
+   * Fires on the thread that receives the response; with an in-process
+   * transport that is the server's dispatch worker, which holds the session's
+   * lock.  Override to track live remote objects or register event handlers;
+   * do not wait for another request in here.
    *
    * @param proxy The newly created proxy (valid, not yet returned to caller).
    */
@@ -226,6 +234,7 @@ class client : public proxy_backend {
    */
   std::future<bison::dynamic> send_request(bison::key_t op, bison::key_t object_id, bison::dynamic payload, bool oneway)
       override;
+  void send_request(bison::key_t op, bison::key_t object_id, bison::dynamic payload, completion done) override;
 
   /**
    * @brief Send a low-level RMI request tagged with an object group.
@@ -310,12 +319,20 @@ class client : public proxy_backend {
   /// shuts the transport down, so connect() can start a new session.
   void release_closed_session();
   void event_loop();
-  void process_frame(const shared::envelope& env);
+  void post(
+      bison::key_t op,
+      bison::key_t object_id,
+      bison::key_t group,
+      bison::dynamic payload,
+      std::optional<completion> done);
+  void process_frame(shared::envelope env);
   void fail_all_pending(bison::key_t code, const std::string& message);
 
   // ── Members ───────────────────────────────────────────────────────────────
 
   bison::synchronized<std::unique_ptr<transport::client_transport_iface>> transport_;
+  shared::serializer_ptr serializer_;
+  std::atomic<bool> handshake_done_{false};
   std::thread worker_;
   std::thread event_thread_;
   std::atomic<bool> running_{false};
@@ -323,7 +340,7 @@ class client : public proxy_backend {
   // Event dispatch queue — worker produces, event_thread_ consumes.
   bison::synchronized<std::queue<std::function<void()>>> event_queue_;
 
-  bison::synchronized<std::unordered_map<bison::hash_t, std::promise<bison::dynamic>>> pending_;
+  bison::synchronized<std::unordered_map<bison::hash_t, completion>> pending_;
 
   bison::synchronized<
       std::unordered_map<bison::hash_t, std::unordered_map<bison::hash_t, std::function<void(bison::dynamic)>>>>

@@ -62,6 +62,12 @@ bison::buffer envelope::encode() const {
   return out.release();
 }
 
+void envelope::detach() {
+  payload.detach_payload();
+  if (error.findField(constants::FIELD_ERROR_CODE) != nullptr)
+    error.detach_payload();
+}
+
 envelope envelope::decode(const bison::buffer& bytes) {
   using namespace constants;
   bison::buffer_deserializer in(bytes);

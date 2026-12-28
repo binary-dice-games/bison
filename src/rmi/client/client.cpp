@@ -54,8 +54,16 @@ void client::connect(bison::dynamic params) {
   shared::register_all_schemas();
   bison::dynamic payload = params; // copy before transport consumes it
   release_closed_session();
-  transport_.withRLock([&](auto& t) { t->open(std::move(params)); });
+  transport_.withRLock([&](auto& t) {
+    if (serializer_->in_process_only() && !t->carries_envelopes())
+      throw std::invalid_argument("This serializer needs an in-process transport");
+    t->open(std::move(params));
+  });
+  handshake_done_.store(false);
   running_.store(true);
+  if (serializer_->in_process_only())
+    transport_.withRLock(
+        [this](auto& t) { t->deliver_to([this](shared::envelope env) { process_frame(std::move(env)); }); });
   worker_ = std::thread(&client::worker_loop, this);
   event_thread_ = std::thread(&client::event_loop, this);
 
@@ -77,6 +85,7 @@ void client::connect(bison::dynamic params) {
       event_thread_.join();
     throw std::runtime_error("RMI connection handshake failed: no response from the peer");
   }
+  handshake_done_.store(true);
   on_connect();
 }
 
@@ -105,14 +114,14 @@ std::future<proxy::dynamic> client::instantiate(bison::key_t ns, bison::key_t kl
   payload[FIELD_NAMESPACE] = ns;
   payload[FIELD_PARAMS] = bison::dynamic_ptr{std::move(params)};
 
-  auto f = send_request(OP_INSTANTIATE, {}, std::move(payload), false);
-  return std::async(std::launch::async, [this, f = std::move(f)]() mutable {
-    auto result = f.get();
-    bison::key_t oid = result.as<bison::key_t>(FIELD_OBJECT_ID);
-    proxy::dynamic p{this, std::move(oid)};
-    on_instantiate(p);
-    return p;
-  });
+  auto promise = std::make_shared<std::promise<proxy::dynamic>>();
+  auto future = promise->get_future();
+  send_request(OP_INSTANTIATE, {}, std::move(payload), resolve_with(promise, [this](bison::dynamic result) {
+                 proxy::dynamic p{this, result.as<bison::key_t>(FIELD_OBJECT_ID)};
+                 on_instantiate(p);
+                 return p;
+               }));
+  return future;
 }
 
 /** @copydoc bdg::bison::rmi::client::destroy */
@@ -197,56 +206,57 @@ client::send_request(bison::key_t op, bison::key_t object_id, bison::dynamic pay
 /** @copydoc bdg::bison::rmi::client::send_request_with_group */
 std::future<bison::dynamic> client::send_request_with_group(
     bison::key_t op, bison::key_t object_id, bison::key_t group, bison::dynamic payload, bool oneway) {
-  const bison::key_t request_id = shared::generate_id();
-  auto frame = [&]() {
-    shared::envelope env;
-    env.kind = KIND_REQUEST;
-    env.op = op;
-    env.request_id = request_id;
-    env.object_id = object_id;
-    env.group = group;
-    env.oneway = oneway;
-    env.payload = std::move(payload);
-    return env.encode();
-  }();
-
+  auto promise = std::make_shared<std::promise<bison::dynamic>>();
+  auto future = promise->get_future();
   if (oneway) {
-    transport_.withRLock([&](auto& t) { t->send(std::move(frame)); });
-    std::promise<bison::dynamic> p;
-    p.set_value(bison::dynamic{});
-    return p.get_future();
-  }
-
-  std::promise<bison::dynamic> promise;
-  auto future = promise.get_future();
-  {
-    auto lp = pending_.wlock();
-    // Once the worker loop has stopped (disconnect detected, or shutdown in
-    // progress), fail new requests immediately instead of queuing them:
-    // nothing would resolve a promise inserted after the last
-    // fail_all_pending(), and the caller's future::get() would block
-    // forever. Checked under pending_'s lock, because every
-    // fail_all_pending() runs after running_ turned false and takes this
-    // lock: a request either sees running_ false here, or is inserted
-    // before that final sweep and failed by it.
-    if (!running_.load(std::memory_order_acquire)) {
-      promise.set_exception(make_transport_error(ERR_TRANSPORT_ERROR, "Client disconnected"));
-      return future;
-    }
-    (*lp)[request_id.id] = std::move(promise);
-  }
-  try {
-    transport_.withRLock([&](auto& t) { t->send(std::move(frame)); });
-  } catch (...) {
-    auto lp = pending_.wlock();
-    auto it = lp->find(request_id.id);
-    if (it != lp->end()) {
-      it->second.set_exception(std::current_exception());
-      lp->erase(it);
-    }
-    throw;
+    post(op, object_id, group, std::move(payload), std::nullopt);
+    promise->set_value(bison::dynamic{});
+  } else {
+    post(op, object_id, group, std::move(payload), resolve_with(promise, [](bison::dynamic r) { return r; }));
   }
   return future;
+}
+
+void client::send_request(bison::key_t op, bison::key_t object_id, bison::dynamic payload, completion done) {
+  post(op, object_id, bison::key_t{0u}, std::move(payload), std::move(done));
+}
+
+/** @brief Send one request; without @p done it is oneway. */
+void client::post(
+    bison::key_t op,
+    bison::key_t object_id,
+    bison::key_t group,
+    bison::dynamic payload,
+    std::optional<completion> done) {
+  shared::envelope env;
+  env.kind = KIND_REQUEST;
+  env.op = op;
+  env.request_id = shared::generate_id();
+  env.object_id = object_id;
+  env.group = group;
+  env.oneway = !done;
+  env.payload = std::move(payload);
+  const bison::hash_t id = env.request_id.id;
+  auto msg = serializer_->pack(std::move(env));
+
+  if (done) {
+    auto lp = pending_.wlock();
+    // Once the worker loop has stopped nothing would complete the request.
+    // Checked under pending_'s lock because the final fail_all_pending()
+    // runs after running_ turned false and takes this lock.
+    if (!running_.load(std::memory_order_acquire)) {
+      lp.unlock();
+      done->failed(make_transport_error(ERR_TRANSPORT_ERROR, "Client disconnected"));
+      return;
+    }
+    (*lp)[id] = std::move(*done);
+  }
+  try {
+    transport_.withRLock([&](auto& t) { t->send_message(std::move(msg)); });
+  } catch (...) {
+    pending_.wlock()->erase(id);
+    throw;
+  }
 }
 
 /** @copydoc bdg::bison::rmi::client::register_event_handler */
@@ -267,9 +277,8 @@ void client::unregister_object_events(bison::key_t object_id) {
  */
 void client::worker_loop() {
   while (running_.load(std::memory_order_acquire)) {
-    bison::buffer frame;
-    bool received = transport_.withRLock([&](auto& t) { return t->receive(frame, std::chrono::milliseconds{50}); });
-    if (!received) {
+    shared::message msg;
+    if (!transport_.withRLock([&](auto& t) { return t->receive_message(msg, std::chrono::milliseconds{50}); })) {
       bool connected = transport_.withRLock([](auto& t) { return t->is_connected(); });
       if (!connected) {
         // Server closed the connection — trigger a clean disconnect.
@@ -280,9 +289,12 @@ void client::worker_loop() {
       continue;
     }
     try {
-      auto env = shared::envelope::decode(frame);
-      process_frame(env);
+      process_frame(shared::to_envelope(*serializer_, std::move(msg)));
     } catch (...) {
+      // Undecodable. Before the first answer that means the peer speaks
+      // another format; without this connect() would wait forever.
+      if (!handshake_done_.load())
+        fail_all_pending(ERR_TRANSPORT_ERROR, "Cannot decode the peer's answer; does it use the same serializer?");
     }
   }
   fail_all_pending(ERR_TRANSPORT_ERROR, "Worker thread exiting");
@@ -318,19 +330,19 @@ void client::event_loop() {
  * @brief Route one decoded envelope to response resolution or event delivery.
  * @param env Decoded envelope object.
  */
-void client::process_frame(const shared::envelope& env) {
+void client::process_frame(shared::envelope env) {
   bison::key_t kind = env.kind;
 
   if (kind == KIND_RESPONSE) {
     bison::key_t request_id = env.request_id;
 
-    std::promise<bison::dynamic> promise;
+    completion done;
     {
       auto lp = pending_.wlock();
       auto it = lp->find(request_id.id);
       if (it == lp->end())
         return;
-      promise = std::move(it->second);
+      done = std::move(it->second);
       lp->erase(it);
     }
 
@@ -340,10 +352,9 @@ void client::process_frame(const shared::envelope& env) {
       if (const auto* msg = env.error.findField(FIELD_ERROR_MESSAGE); msg != nullptr) {
         message = msg->as<std::string>();
       }
-      promise.set_exception(
-          std::make_exception_ptr(std::runtime_error(message + " (code=" + std::to_string(code.id) + ")")));
+      done.failed(make_transport_error(code, message));
     } else {
-      promise.set_value(env.payload.clone());
+      done.done(std::move(env.payload));
     }
 
   } else if (kind == KIND_EVENT) {
@@ -390,15 +401,13 @@ void client::process_frame(const shared::envelope& env) {
  * @param message Human-readable error message.
  */
 void client::fail_all_pending(bison::key_t code, const std::string& message) {
-  std::unordered_map<bison::hash_t, std::promise<bison::dynamic>> local;
+  std::unordered_map<bison::hash_t, completion> local;
   {
     auto lp = pending_.wlock();
     local = std::move(*lp);
   }
-  for (auto& [id, promise] : local) {
-    promise.set_exception(
-        std::make_exception_ptr(std::runtime_error(message + " (code=" + std::to_string(code.id) + ")")));
-  }
+  for (auto& [id, done] : local)
+    done.failed(make_transport_error(code, message));
 }
 
 } // namespace bdg::bison::rmi

@@ -325,6 +325,10 @@ Format decoder.
 
 ## 5. Transport Framing
 
+This document describes the default serializer (`bison_serializer`). An
+application may give both ends another one; a client and server in the same
+process can pass envelopes without producing bytes (`null_serializer`).
+
 The envelope byte buffer produced in §4 is transmitted over the transport layer
 wrapped in a lightweight length-prefix frame.
 

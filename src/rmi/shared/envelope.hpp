@@ -39,6 +39,13 @@ struct envelope {
 
   /** @brief Decode a transport frame into an envelope object. */
   static envelope decode(const bison::buffer& bytes);
+
+  /**
+   * @brief Make this envelope equal to `decode(encode())` without encoding:
+   *        see `bison::dynamic::detach_payload()`. Call it on the sending thread,
+   *        under the locks that protect the payload.
+   */
+  void detach();
 };
 
 } // namespace bdg::bison::rmi::shared

@@ -1401,6 +1401,17 @@ class dynamic {
   /** @brief `buffer_deserializer` counterpart of `deserialize_instance()`. */
   inline static dynamic_ptr deserialize_instance(buffer_deserializer& in);
 
+  /**
+   * @brief Turn this object into what `deserialize()` would return for its
+   *        serialized bytes, without producing the bytes.
+   *
+   * Methods, userdata, factory and field attributes are dropped, and nested
+   * objects become fresh registered-class instances that share nothing with
+   * the caller. A nested object that only this tree refers to is moved from;
+   * one that somebody else also holds is copied.
+   */
+  inline void detach_payload();
+
   /// @brief Callable type stored in registered class prototypes.
   using factory_fn = std::function<dynamic_ptr()>;
 
@@ -1969,6 +1980,10 @@ class dynamic {
   mutable std::shared_ptr<userdata> userdata_;
   factory_fn factory_; // set once by the factory-aware addClass; empty → plain-dynamic fallback
 
+  /// @brief Give a deserialized object the concrete type of its class.
+  inline static dynamic_ptr to_instance(dynamic&& dyn);
+  inline static dynamic_ptr detach_nested(dynamic_ptr ptr);
+
   /// @brief Parent class of a registered prototype. Does not touch the lookup
   /// index: threads that share a prototype hold only the registry's read lock.
   key_t parent_key() const {
@@ -2308,7 +2323,46 @@ inline dynamic dynamic::deserialize(buffer_deserializer& in) {
 }
 
 inline dynamic_ptr dynamic::deserialize_instance(buffer_deserializer& in) {
-  dynamic dyn = dynamic::deserialize(in);
+  return to_instance(dynamic::deserialize(in));
+}
+
+inline void dynamic::detach_payload() {
+  methods_.clear();
+  userdata_.reset();
+  factory_ = nullptr;
+  reset_field_lookup();
+  for (auto& kv : fields_) {
+    kv.second.attributes_.clear();
+    if (kv.second.is<dynamic_ptr>()) {
+      auto& ptr = kv.second.as<dynamic_ptr>();
+      ptr = detach_nested(std::move(ptr));
+    }
+  }
+}
+
+inline dynamic_ptr dynamic::detach_nested(dynamic_ptr ptr) {
+  if (!ptr)
+    return ptr;
+  // A plain object that only this tree refers to already is what
+  // deserialize() would build: keep the node. Reading the namespace first
+  // materializes its inherited default, as to_instance() does.
+  if (ptr.use_count() == 1 && typeid(*ptr) == typeid(dynamic) && !ptr->get_as<key_t>(NAMESPACE) &&
+      !ptr->get_as<key_t>(CLASS)) {
+    ptr->detach_payload();
+    return ptr;
+  }
+  dynamic plain;
+  // The copy leaves grandchildren with a second owner, so they are copied in
+  // turn; a moved map keeps them exclusively owned.
+  if (ptr.use_count() == 1)
+    plain.fields_ = std::move(ptr->fields_);
+  else
+    plain.fields_ = ptr->fields_;
+  plain.detach_payload();
+  return to_instance(std::move(plain));
+}
+
+inline dynamic_ptr dynamic::to_instance(dynamic&& dyn) {
   auto ns = dyn.get_as<key_t>(NAMESPACE);
   auto klass = dyn.get_as<key_t>(CLASS);
   dynamic_ptr instance = create_instance(ns, klass);

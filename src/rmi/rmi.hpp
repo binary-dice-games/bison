@@ -22,6 +22,7 @@
 #include "src/rmi/shared/ids.hpp"
 #include "src/rmi/shared/profiling.hpp"
 #include "src/rmi/shared/schemas.hpp"
+#include "src/rmi/shared/serializer.hpp"
 #include "src/rmi/standalone/standalone.hpp"
 #include "src/rmi/transport/memory_transport.hpp"
 #include "src/rmi/transport/named_pipe_transport.hpp"

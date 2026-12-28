@@ -677,6 +677,107 @@ TEST(ServerSessionCleanup, ClientThatDisconnectsIsDroppedOnce) {
   EXPECT_EQ(srv.destroyed.withRLock([](const int& n) { return n; }), 1);
 }
 
+// ── dynamic::detach_payload(): same result as a serialize/deserialize round trip ─────
+
+namespace {
+
+struct detach_widget : dynamic {
+  explicit detach_widget(dynamic&& base) : dynamic(std::move(base)) {}
+};
+
+void register_detach_widget() {
+  static const bool once = [] {
+    auto proto = dynamic_ptr{"DetachWidget"_key, {{"size"_key, int32_t{4}}}};
+    return dynamic::addClass(
+        "detach"_key,
+        proto,
+        bdg::bison::key_t{0U},
+        dynamic::make_factory<detach_widget>("detach"_key, "DetachWidget"_key));
+  }();
+  (void)once;
+}
+
+buffer bytes_of(const dynamic& d) {
+  buffer_serializer out;
+  d.serialize(out);
+  return out.release();
+}
+
+dynamic detach_sample(const dynamic_ptr& shared_child) {
+  dynamic d;
+  d["none"_key] = field{};
+  d["hash"_key] = hash_t{7};
+  d["key"_key] = bdg::bison::key_t{"k"};
+  d["flag"_key] = true;
+  d["int"_key] = int32_t{-3};
+  d["float"_key] = 1.5f;
+  d["text"_key] = std::string{"text"};
+  d["bools"_key] = std::vector<bool>{true, false};
+  d["ints"_key] = std::vector<int32_t>{1, 2};
+  d["floats"_key] = std::vector<float>{1.0f, 2.0f};
+  d["blob"_key] = std::vector<uint8_t>{1, 2, 3};
+  d["null"_key] = field{dynamic_ptr{std::shared_ptr<dynamic>{}}};
+  d["shared"_key] = shared_child;
+  dynamic own{"DetachWidget"_key};
+  own[dynamic::NAMESPACE] = bdg::bison::key_t{"detach"};
+  own["deep"_key] = dynamic_ptr{dynamic{}};
+  d["own"_key] = dynamic_ptr{std::move(own)};
+  d[size_t{0}] = std::string{"numeric"};
+  return d;
+}
+
+} // namespace
+
+TEST(DynamicDetach, EqualsASerializationRoundTrip) {
+  register_detach_widget();
+  dynamic_ptr shared_child{dynamic{}};
+  (*shared_child)["x"_key] = int32_t{1};
+  auto d = detach_sample(shared_child);
+  auto bytes = bytes_of(d);
+  buffer_deserializer in(bytes);
+  const auto round_trip = dynamic::deserialize(in);
+  d.detach_payload();
+  EXPECT_EQ(bytes_of(d), bytes_of(round_trip));
+  EXPECT_NE(std::dynamic_pointer_cast<detach_widget>(d["own"_key].as<dynamic_ptr>()), nullptr);
+}
+
+TEST(DynamicDetach, SharesNothingWithTheSender) {
+  dynamic_ptr shared_child{dynamic{}};
+  dynamic_ptr grandchild{dynamic{}};
+  (*shared_child)["g"_key] = grandchild;
+  dynamic d;
+  d["c"_key] = shared_child;
+  d.detach_payload();
+  auto c = d["c"_key].as<dynamic_ptr>();
+  EXPECT_NE(c.get(), shared_child.get());
+  EXPECT_NE((*c)["g"_key].as<dynamic_ptr>().get(), grandchild.get());
+  (*grandchild)["late"_key] = true;
+  EXPECT_EQ((*c)["g"_key].as<dynamic_ptr>()->findField("late"_key), nullptr);
+  EXPECT_EQ((*shared_child)["g"_key].as<dynamic_ptr>().get(), grandchild.get()); // the sender's tree is untouched
+}
+
+TEST(DynamicDetach, MovesWhatOnlyTheMessageOwns) {
+  dynamic child;
+  child["blob"_key] = std::vector<uint8_t>(1000, 1);
+  dynamic d;
+  d["c"_key] = dynamic_ptr{std::move(child)};
+  const auto* data = (*d["c"_key].as<dynamic_ptr>())["blob"_key].as<std::vector<uint8_t>>().data();
+  d.detach_payload();
+  EXPECT_EQ((*d["c"_key].as<dynamic_ptr>())["blob"_key].as<std::vector<uint8_t>>().data(), data);
+}
+
+TEST(DynamicDetach, DropsMethodsUserdataAndAttributes) {
+  dynamic child;
+  child.addMethod("m"_key, method{[](dynamic&, const dynamic&) -> dynamic { return dynamic{}; }});
+  child.addField("a"_key, field{1.0f, attr<DisplayName>("A")});
+  dynamic d;
+  d["c"_key] = dynamic_ptr{std::move(child)};
+  d.detach_payload();
+  auto c = d["c"_key].as<dynamic_ptr>();
+  EXPECT_EQ(c->findMethod("m"_key), nullptr);
+  EXPECT_EQ(c->findField("a"_key)->findAttribute<DisplayName>(), nullptr);
+}
+
 TEST(MemoryTransport, SendReceivePair) {
   memory_server_transport server_transport;
   server_transport.start(dynamic{});
@@ -817,18 +918,126 @@ TEST(StreamTransport, EmptyFrameRoundTrip) {
   EXPECT_TRUE(received.empty());
 }
 
+// ── Dispatch workers ─────────────────────────────────────────────────────────
+
+// Idle workers sleep until a session arrives, and one worker serves several.
+TEST(RmiDispatchPool, OneWorkerServesSessionsThatArriveLater) {
+  clearClassRegistry();
+  memory_server_transport server_transport;
+  server srv{server_transport};
+  srv.set_max_dispatch_workers(1);
+  srv.listen(dynamic{});
+  std::vector<std::unique_ptr<client>> clients;
+  for (int i = 0; i < 3; ++i) {
+    clients.push_back(std::make_unique<client>(server_transport.connect()));
+    clients.back()->connect();
+    for (auto& c : clients)
+      EXPECT_NO_THROW(c->get_dictionary().get());
+  }
+  clients.clear();
+  srv.stop();
+}
+
+TEST(RmiDispatchPool, MalformedFrameIsAnsweredWithInvalidRequest) {
+  clearClassRegistry();
+  memory_server_transport server_transport;
+  server srv{server_transport};
+  srv.listen(dynamic{});
+  auto raw = server_transport.connect();
+  raw.send(buffer{'n', 'o'});
+  buffer frame;
+  ASSERT_TRUE(raw.receive(frame));
+  EXPECT_EQ(envelope::decode(frame).error.as<bison_key_t>(FIELD_ERROR_CODE).id, ERR_INVALID_REQUEST.id);
+  raw.shutdown();
+  srv.stop();
+}
+
+// ── Serializers ──────────────────────────────────────────────────────────────
+
+/// A format of its own: the bison bytes, with every bit flipped.
+struct flipped_serializer : bison_serializer {
+  static buffer flip(const buffer& bytes) {
+    buffer out = bytes;
+    for (auto& byte : out)
+      byte = static_cast<uint8_t>(~byte);
+    return out;
+  }
+  message pack(envelope env) const override {
+    ++packed;
+    return flip(env.encode());
+  }
+  envelope unpack(const buffer& bytes) const override {
+    return envelope::decode(flip(bytes));
+  }
+  mutable std::atomic<int> packed{0};
+};
+
+TEST(Serializer, CustomFormatWorksOverAnExistingTransport) {
+  clearClassRegistry();
+  const std::string name = make_abstract_pipe_name();
+  named_pipe_server_transport server_transport{name};
+  auto format = std::make_shared<flipped_serializer>();
+  server srv{server_transport, format};
+  srv.listen(dynamic{});
+  client c{std::make_unique<named_pipe_client_transport>(name), format};
+  c.connect();
+  EXPECT_NO_THROW(c.get_dictionary().get());
+  EXPECT_GE(format->packed.load(), 4); // two requests, two responses
+  c.disconnect();
+  srv.stop();
+}
+
+TEST(Serializer, NullNeedsAnInProcessTransport) {
+  auto null = std::make_shared<null_serializer>();
+  const std::string name = make_abstract_pipe_name();
+  named_pipe_server_transport server_transport{name};
+  client c{std::make_unique<named_pipe_client_transport>(name), null};
+  EXPECT_THROW(c.connect(), std::invalid_argument);
+  server srv{server_transport, null};
+  EXPECT_THROW(srv.listen(dynamic{}), std::invalid_argument);
+}
+
+// The receiver only unpacks bytes, so on the memory transport the two built-in
+// serializers understand each other.
+TEST(Serializer, NullAndBisonCanBeMixedInProcess) {
+  clearClassRegistry();
+  serializer_ptr null = std::make_shared<null_serializer>();
+  for (bool null_client : {true, false}) {
+    memory_server_transport server_transport;
+    server srv{server_transport, null_client ? default_serializer() : null};
+    srv.listen(dynamic{});
+    client c{server_transport.connect(), null_client ? null : default_serializer()};
+    c.connect();
+    EXPECT_NO_THROW(c.get_dictionary().get());
+    c.disconnect();
+    srv.stop();
+  }
+}
+
+TEST(Serializer, MismatchFailsInsteadOfHanging) {
+  clearClassRegistry();
+  memory_server_transport server_transport;
+  server srv{server_transport, std::make_shared<flipped_serializer>()};
+  srv.listen(dynamic{});
+  client c{server_transport.connect()};
+  EXPECT_THROW(c.connect(), std::runtime_error);
+  c.disconnect();
+  srv.stop();
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 9. End-to-end: connect / disconnect
 // ═════════════════════════════════════════════════════════════════════════════
 
-class RmiE2E : public ::testing::Test {
+/// Every end-to-end test runs with both built-in serializers.
+class RmiE2E : public ::testing::TestWithParam<serializer_ptr> {
  protected:
   memory_server_transport server_transport;
   std::unique_ptr<server> srv;
 
   void SetUp() override {
     clearClassRegistry();
-    srv = std::make_unique<server>(server_transport);
+    srv = std::make_unique<server>(server_transport, GetParam());
     srv->listen(dynamic{});
   }
 
@@ -838,11 +1047,17 @@ class RmiE2E : public ::testing::Test {
   }
 
   client make_client() {
-    return client{server_transport.connect()};
+    return client{server_transport.connect(), GetParam()};
   }
 };
 
-TEST_F(RmiE2E, ConnectAndDisconnect) {
+INSTANTIATE_TEST_SUITE_P(
+    Serializers,
+    RmiE2E,
+    ::testing::Values(default_serializer(), std::make_shared<null_serializer>()),
+    [](const auto& info) { return info.param->in_process_only() ? "Null" : "Bison"; });
+
+TEST_P(RmiE2E, ConnectAndDisconnect) {
   auto c = make_client();
   EXPECT_NO_THROW(c.connect());
   EXPECT_NO_THROW(c.disconnect());
@@ -853,7 +1068,7 @@ TEST_F(RmiE2E, ConnectAndDisconnect) {
 // disconnected) must fail fast instead of hanging forever. fail_all_pending()
 // only runs once, when the worker loop exits, so any promise inserted into
 // pending_ *after* that point would otherwise never be resolved.
-TEST_F(RmiE2E, RequestAfterDisconnectFailsFastInsteadOfHanging) {
+TEST_P(RmiE2E, RequestAfterDisconnectFailsFastInsteadOfHanging) {
   auto c = make_client();
   c.connect();
   c.disconnect();
@@ -869,7 +1084,7 @@ TEST_F(RmiE2E, RequestAfterDisconnectFailsFastInsteadOfHanging) {
 // pending_, so a disconnect that ran its final fail_all_pending() in between
 // left that promise unresolved and the caller's future::get() blocked
 // forever.
-TEST_F(RmiE2E, RequestsRacingDisconnectAreAllResolved) {
+TEST_P(RmiE2E, RequestsRacingDisconnectAreAllResolved) {
   for (int round = 0; round < 50; ++round) {
     auto c = make_client();
     c.connect();
@@ -1015,7 +1230,8 @@ dynamic make_tls_client_connect_params(const std::string& username = "") {
   return params;
 }
 
-std::atomic<uint16_t> g_tls_auth_port{29600};
+// Starts anywhere in a range: ctest runs each test in its own process, in parallel.
+std::atomic<uint16_t> g_tls_auth_port{static_cast<uint16_t>(27000 + generate_id().id % 900)};
 
 } // namespace
 
@@ -1065,7 +1281,7 @@ TEST(RmiAuthOverTls, AcceptingModuleFiresOnAuthenticatedWithIdentityOverTls) {
 // 7. End-to-end: describe
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, DescribeAllClassesReturnsRegistered) {
+TEST_P(RmiE2E, DescribeAllClassesReturnsRegistered) {
   // Register a class before connecting.
   auto proto = dynamic_ptr{"TestWidget"_key, {{"width"_key, int32_t{0}}, {"height"_key, int32_t{0}}}};
   dynamic::addClass(0U, proto, 0U);
@@ -1092,14 +1308,14 @@ TEST_F(RmiE2E, DescribeAllClassesReturnsRegistered) {
 // 8. End-to-end: instantiate / get / set / clear / destroy
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, InstantiateUnregisteredClassFails) {
+TEST_P(RmiE2E, InstantiateUnregisteredClassFails) {
   auto c = make_client();
   c.connect();
   EXPECT_THROW(c.instantiate(0U, "NoSuchClass"_key).get(), std::runtime_error);
   c.disconnect();
 }
 
-TEST_F(RmiE2E, InstantiateAndDestroyRegisteredClass) {
+TEST_P(RmiE2E, InstantiateAndDestroyRegisteredClass) {
   auto proto = dynamic_ptr{"Counter"_key, {{"value"_key, int32_t{0}}}};
   dynamic::addClass(0U, proto, 0U);
 
@@ -1114,7 +1330,7 @@ TEST_F(RmiE2E, InstantiateAndDestroyRegisteredClass) {
   c.disconnect();
 }
 
-TEST_F(RmiE2E, InstantiateWithoutNamespaceUsesGlobalOnly) {
+TEST_P(RmiE2E, InstantiateWithoutNamespaceUsesGlobalOnly) {
   auto proto = dynamic_ptr{"NsOnlyType"_key, {{"value"_key, int32_t{0}}}};
   dynamic::addClass("math"_key, proto, 0U);
 
@@ -1125,7 +1341,7 @@ TEST_F(RmiE2E, InstantiateWithoutNamespaceUsesGlobalOnly) {
   c.disconnect();
 }
 
-TEST_F(RmiE2E, InstantiateWithExplicitNamespaceSucceeds) {
+TEST_P(RmiE2E, InstantiateWithExplicitNamespaceSucceeds) {
   auto proto = dynamic_ptr{"NsType"_key, {{"value"_key, int32_t{0}}}};
   dynamic::addClass("math"_key, proto, 0U);
 
@@ -1140,7 +1356,7 @@ TEST_F(RmiE2E, InstantiateWithExplicitNamespaceSucceeds) {
   c.disconnect();
 }
 
-TEST_F(RmiE2E, SetAndGetField) {
+TEST_P(RmiE2E, SetAndGetField) {
   auto proto = dynamic_ptr{"Box"_key, {{"x"_key, int32_t{0}}, {"y"_key, int32_t{0}}}};
   dynamic::addClass(0U, proto, 0U);
 
@@ -1167,7 +1383,7 @@ TEST_F(RmiE2E, SetAndGetField) {
   c.disconnect();
 }
 
-TEST_F(RmiE2E, GetProjection) {
+TEST_P(RmiE2E, GetProjection) {
   auto proto = dynamic_ptr{
       "Rect"_key,
       {{"left"_key, int32_t{0}}, {"top"_key, int32_t{0}}, {"right"_key, int32_t{0}}, {"bottom"_key, int32_t{0}}}};
@@ -1204,7 +1420,7 @@ TEST_F(RmiE2E, GetProjection) {
   c.disconnect();
 }
 
-TEST_F(RmiE2E, ClearResetsFields) {
+TEST_P(RmiE2E, ClearResetsFields) {
   auto proto = dynamic_ptr{"Slot"_key, {{"value"_key, int32_t{0}}}};
   dynamic::addClass(0U, proto, 0U);
 
@@ -1237,7 +1453,7 @@ TEST_F(RmiE2E, ClearResetsFields) {
 // 9. End-to-end: call
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, CallMethod) {
+TEST_P(RmiE2E, CallMethod) {
   // Register a class with an "add" method.
   auto proto = dynamic_ptr{"Calc"_key, {{"result"_key, int32_t{0}}}};
   proto->addMethod("add"_key, method{[](dynamic& /*self*/, const dynamic& params) {
@@ -1267,7 +1483,7 @@ TEST_F(RmiE2E, CallMethod) {
   c.disconnect();
 }
 
-TEST_F(RmiE2E, OnewayCallResolvesImmediately) {
+TEST_P(RmiE2E, OnewayCallResolvesImmediately) {
   auto proto = dynamic_ptr{"Sink"_key, {}};
   proto->addMethod("noop"_key, method{[](dynamic& /*s*/, const dynamic& /*p*/) { return dynamic{}; }});
   dynamic::addClass(0U, proto, 0U);
@@ -1292,7 +1508,7 @@ TEST_F(RmiE2E, OnewayCallResolvesImmediately) {
 // 10. Object lifecycle hooks
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, ConstructAndDestructHooksAreCalled) {
+TEST_P(RmiE2E, ConstructAndDestructHooksAreCalled) {
   std::atomic<int> construct_count{0};
   std::atomic<int> destruct_count{0};
 
@@ -1319,7 +1535,7 @@ TEST_F(RmiE2E, ConstructAndDestructHooksAreCalled) {
   c.disconnect();
 }
 
-TEST_F(RmiE2E, SetterHookTransformsPatch) {
+TEST_P(RmiE2E, SetterHookTransformsPatch) {
   auto proto = dynamic_ptr{"Clamped"_key, {{"v"_key, int32_t{0}}}};
   // __setter clamps v to [0, 100].
   proto->addMethod(HOOK_SETTER, method{[](dynamic& /*self*/, const dynamic& patch) {
@@ -1353,7 +1569,7 @@ TEST_F(RmiE2E, SetterHookTransformsPatch) {
   c.disconnect();
 }
 
-TEST_F(RmiE2E, SetterHookProbingMissingFieldDoesNotBreakSubsequentCalls) {
+TEST_P(RmiE2E, SetterHookProbingMissingFieldDoesNotBreakSubsequentCalls) {
   // Regression test: a __setter hook commonly probes patch.findField<T>()
   // for an optional field that a given update may or may not include (e.g.
   // updating "progress" without "status"). That probe, when it misses,
@@ -1399,7 +1615,7 @@ TEST_F(RmiE2E, SetterHookProbingMissingFieldDoesNotBreakSubsequentCalls) {
   c.disconnect();
 }
 
-TEST_F(RmiE2E, GetterHookTransformsResult) {
+TEST_P(RmiE2E, GetterHookTransformsResult) {
   auto proto = dynamic_ptr{"Doubled"_key, {{"n"_key, int32_t{0}}}};
   // __getter doubles the value of n in the response.
   proto->addMethod(HOOK_GETTER, method{[](dynamic& /*self*/, const dynamic& snap) {
@@ -1434,7 +1650,7 @@ TEST_F(RmiE2E, GetterHookTransformsResult) {
 // 11. Context isolation: two clients cannot see each other's objects
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, TwoClientsAreIsolated) {
+TEST_P(RmiE2E, TwoClientsAreIsolated) {
   auto proto = dynamic_ptr{"Isolated"_key, {{"v"_key, int32_t{0}}}};
   dynamic::addClass(0U, proto, 0U);
 
@@ -1474,7 +1690,7 @@ TEST_F(RmiE2E, TwoClientsAreIsolated) {
 // 12. Server-initiated events
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, ServerEmitsEventReceivedByClient) {
+TEST_P(RmiE2E, ServerEmitsEventReceivedByClient) {
   std::atomic<int> event_count{0};
   std::atomic<bool> got_value{false};
 
@@ -1574,7 +1790,7 @@ TEST_F(RmiE2E, ServerEmitsEventReceivedByClient) {
 // 13. onEvent handler receives events dispatched by the client worker
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, OnEventHandlerInvokedOnClientThread) {
+TEST_P(RmiE2E, OnEventHandlerInvokedOnClientThread) {
   std::atomic<int> handler_calls{0};
   std::atomic<int> received_value{0};
 
@@ -1623,7 +1839,7 @@ TEST_F(RmiE2E, OnEventHandlerInvokedOnClientThread) {
 // 14. Disconnect cleanup: server destroys remaining objects
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, DisconnectInvokesDestructOnRemainingObjects) {
+TEST_P(RmiE2E, DisconnectInvokesDestructOnRemainingObjects) {
   std::atomic<int> destruct_count{0};
 
   auto proto = dynamic_ptr{"Ephemeral"_key, {}};
@@ -1652,7 +1868,7 @@ TEST_F(RmiE2E, DisconnectInvokesDestructOnRemainingObjects) {
 // 15. Concurrent requests are handled correctly
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, ConcurrentCallsReturnCorrectResults) {
+TEST_P(RmiE2E, ConcurrentCallsReturnCorrectResults) {
   auto proto = dynamic_ptr{"Echo"_key, {}};
   proto->addMethod(
       "echo"_key, method{[](dynamic& /*self*/, const dynamic& params) { return dynamic{params.clone()}; }});
@@ -1964,7 +2180,8 @@ class hook_tracking_standalone : public standalone {
   std::atomic<int> create_object_calls{0};
   std::atomic<int> before_dispatch_calls{0};
   std::atomic<int> after_dispatch_calls{0};
-  std::atomic<hash_t> last_after_dispatch_op{0};
+  /// Operations in the order they ran.
+  synchronized<std::vector<hash_t>> after_dispatch_ops;
 
  protected:
   void on_session_created(context& ctx) override {
@@ -1985,7 +2202,7 @@ class hook_tracking_standalone : public standalone {
   }
   void on_after_dispatch(context& ctx, bison_key_t op) noexcept override {
     (void)ctx;
-    last_after_dispatch_op.store(static_cast<hash_t>(op));
+    after_dispatch_ops.wlock()->push_back(static_cast<hash_t>(op));
     ++after_dispatch_calls;
   }
 };
@@ -2011,54 +2228,66 @@ TEST_F(StandaloneTests, DispatchHooksBracketEveryOperation) {
   dynamic::addClass(0U, proto);
 
   hook_tracking_standalone sa;
-
   auto proxy = sa.instantiate(0U, "Hooked"_key).get();
-  EXPECT_EQ(sa.create_object_calls.load(), 1);
-  EXPECT_EQ(sa.before_dispatch_calls.load(), sa.after_dispatch_calls.load());
-  int after_instantiate = sa.before_dispatch_calls.load();
-  EXPECT_GE(after_instantiate, 1);
-
   dynamic fields;
   fields["v"_key] = int32_t{5};
   proxy.set(std::move(fields)).get();
-  EXPECT_GT(sa.before_dispatch_calls.load(), after_instantiate);
-  EXPECT_EQ(sa.before_dispatch_calls.load(), sa.after_dispatch_calls.load());
-
   proxy.get().get();
-  EXPECT_EQ(sa.before_dispatch_calls.load(), sa.after_dispatch_calls.load());
-
+  EXPECT_THROW(proxy.call("missing"_key, dynamic{}).get(), std::runtime_error);
+  sa.get_help().get();
   sa.destroy(std::move(proxy));
-  EXPECT_EQ(sa.before_dispatch_calls.load(), sa.after_dispatch_calls.load());
-  EXPECT_EQ(sa.create_object_calls.load(), 1); // destroy does not re-create
+
+  // A result arrives after the hook has run. Opening the session is not reported.
+  const std::vector<hash_t> expected{OP_INSTANTIATE.id, OP_SET.id, OP_GET.id, OP_CALL.id, OP_HELP.id, OP_DESTROY.id};
+  EXPECT_EQ(*sa.after_dispatch_ops.rlock(), expected);
+  EXPECT_EQ(sa.before_dispatch_calls.load(), static_cast<int>(expected.size()));
+  EXPECT_EQ(sa.after_dispatch_calls.load(), static_cast<int>(expected.size()));
+  EXPECT_EQ(sa.create_object_calls.load(), 1); // only instantiate creates
 }
 
-TEST_F(StandaloneTests, AfterDispatchReceivesTheOperation) {
-  auto proto = dynamic_ptr{"OpTracked"_key, {{"v"_key, int32_t{0}}}};
+TEST_F(StandaloneTests, EventHandlerMayCallBackAndWait) {
+  auto proto = dynamic_ptr{"Emitter"_key, {{"v"_key, int32_t{7}}}};
   dynamic::addClass(0U, proto);
 
-  hook_tracking_standalone sa;
+  standalone sa;
+  auto proxy = sa.instantiate(0U, "Emitter"_key).get();
+  std::promise<int32_t> seen;
+  proxy.onEvent("tick"_key, [&](dynamic params) {
+    // Would deadlock if handlers ran on the thread that serves requests.
+    auto fields = proxy.get().get();
+    seen.set_value(fields["v"_key].as<int32_t>() + params["n"_key].as<int32_t>());
+  });
+  {
+    auto ctx = sa.session_context()->wlock();
+    dynamic params;
+    params["n"_key] = int32_t{1};
+    (*ctx)->emit_event(proxy.object_id(), "tick"_key, std::move(params));
+  }
+  auto result = seen.get_future();
+  ASSERT_EQ(result.wait_for(std::chrono::seconds{5}), std::future_status::ready);
+  EXPECT_EQ(result.get(), 8);
+}
 
-  auto proxy = sa.instantiate(0U, "OpTracked"_key).get();
-  EXPECT_EQ(sa.last_after_dispatch_op.load(), static_cast<hash_t>(OP_INSTANTIATE));
+TEST_F(StandaloneTests, DisconnectDestroysObjectsAndFailsLaterOperations) {
+  std::atomic<int> destructed{0};
+  auto proto = dynamic_ptr{"Leftover"_key, {}};
+  proto->addMethod(HOOK_DESTRUCT, method{[&destructed](dynamic&, const dynamic&) {
+                     ++destructed;
+                     return dynamic{};
+                   }});
+  dynamic::addClass(0U, proto);
 
-  dynamic fields;
-  fields["v"_key] = int32_t{7};
-  proxy.set(std::move(fields)).get();
-  EXPECT_EQ(sa.last_after_dispatch_op.load(), static_cast<hash_t>(OP_SET));
-
-  proxy.get().get();
-  EXPECT_EQ(sa.last_after_dispatch_op.load(), static_cast<hash_t>(OP_GET));
-
-  sa.get_help().get();
-  EXPECT_EQ(sa.last_after_dispatch_op.load(), static_cast<hash_t>(OP_HELP));
-
-  sa.destroy(std::move(proxy));
-  EXPECT_EQ(sa.last_after_dispatch_op.load(), static_cast<hash_t>(OP_DESTROY));
+  standalone sa;
+  auto proxy = sa.instantiate(0U, "Leftover"_key).get();
+  EXPECT_NE(sa.session_context(), nullptr);
+  sa.disconnect();
+  EXPECT_EQ(destructed.load(), 1);
+  EXPECT_THROW(proxy.get().get(), std::runtime_error);
 }
 
 // A hook that calls back into instantiate().get() from within
-// on_session_created() must not deadlock -- proves ctx_'s lock is released
-// before the hook runs.
+// on_session_created() must not deadlock -- proves that no lock is held while
+// the hook runs.
 class reentrant_standalone : public standalone {
  public:
   bool instantiated_from_hook = false;
@@ -2212,7 +2441,7 @@ TEST_F(StandaloneTests, DescribeSpecificClassIncludesMethodList) {
 // 18. Describe with attribute metadata — server/client (E2E)
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, DescribeAllIncludesClassAttributes) {
+TEST_P(RmiE2E, DescribeAllIncludesClassAttributes) {
   field score_field{int32_t{0}, attr<DisplayName>("Score"), attr<Required>()};
   auto proto = dynamic_ptr{"RankedPlayer"_key};
   proto->addField("score"_key, std::move(score_field));
@@ -2240,7 +2469,7 @@ TEST_F(RmiE2E, DescribeAllIncludesClassAttributes) {
   c.disconnect();
 }
 
-TEST_F(RmiE2E, DescribeSpecificClassIncludesFieldAttributes) {
+TEST_P(RmiE2E, DescribeSpecificClassIncludesFieldAttributes) {
   field name_field{
       std::string{}, attr<DisplayName>("Player Name"), attr<Description>("Full display name"), attr<Required>()};
   field rank_field{int32_t{0}, attr<DisplayName>("Rank"), attr<Obsolete>("Use tier instead")};
@@ -2281,7 +2510,7 @@ TEST_F(RmiE2E, DescribeSpecificClassIncludesFieldAttributes) {
 // 19. Method metadata in describe responses
 // ═════════════════════════════════════════════════════════════════════════════
 
-TEST_F(RmiE2E, DescribeSpecificClassIncludesMethodAttributes) {
+TEST_P(RmiE2E, DescribeSpecificClassIncludesMethodAttributes) {
   auto proto = dynamic_ptr{"RemoteCalc"_key};
   proto->addMethod(
       "add"_key,
@@ -2400,7 +2629,7 @@ TEST_F(StandaloneTests, GetDictionaryReturnsMethodParamDisplayNames) {
   EXPECT_EQ(sum_entry->as<std::string>(), "Sum");
 }
 
-TEST_F(RmiE2E, GetDictionaryReturnsDisplayNamesEndToEnd) {
+TEST_P(RmiE2E, GetDictionaryReturnsDisplayNamesEndToEnd) {
   field hp_field{int32_t{100}, attr<DisplayName>("Hit Points")};
   auto proto = dynamic_ptr{"E2EHero"_key};
   proto->addField("hp"_key, std::move(hp_field));
@@ -2453,7 +2682,7 @@ TEST_F(StandaloneTests, GetHelpReturnsDescriptionField) {
   EXPECT_NE(text.find("Increment"), std::string::npos);
 }
 
-TEST_F(RmiE2E, GetHelpEndToEndContainsClassNames) {
+TEST_P(RmiE2E, GetHelpEndToEndContainsClassNames) {
   auto proto = dynamic_ptr{"E2EService"_key};
   dynamic::addClass(
       0U, proto, 0U, {attr<DisplayName>("E2E Service"), attr<Description>("A service for end-to-end help tests")});

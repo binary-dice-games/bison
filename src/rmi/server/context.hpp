@@ -7,9 +7,11 @@
 
 #include "src/bison/bison.hpp"
 #include "src/rmi/shared/ids.hpp"
+#include "src/rmi/shared/serializer.hpp"
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -60,6 +62,13 @@ struct context {
    * stack as the request that's currently being dispatched.
    */
   bison::hash_t current_group{0u};
+
+  /**
+   * @brief Where a response of the request being dispatched is kept until
+   *        `server::on_after_dispatch()` has run; null outside dispatch, when
+   *        responses are sent at once. Managed by the server.
+   */
+  std::optional<shared::message>* held_response{nullptr};
 
   /**
    * @brief Object IDs filed under each group, keyed by group hash.

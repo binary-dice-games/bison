@@ -24,8 +24,10 @@ namespace bdg::bison::rmi::transport {
  * for pending-item signalling without exposing raw mutexes to callers.
  */
 struct memory_channel {
-  bison::synchronized<std::queue<bison::buffer>> c2s;
-  bison::synchronized<std::queue<bison::buffer>> s2c;
+  bison::synchronized<std::queue<shared::message>> c2s;
+  bison::synchronized<std::queue<shared::message>> s2c;
+  /// Set by the client to take envelopes on the sending thread.
+  bison::synchronized<std::function<void(shared::envelope)>> client_sink;
   std::atomic<bool> closed{false};
 };
 
@@ -51,6 +53,13 @@ class memory_client_transport : public client_transport_iface {
    * @return `true` when a frame was received; otherwise `false`.
    */
   bool receive(bison::buffer& frame, std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) override;
+
+  void send_message(shared::message msg) override;
+  bool receive_message(shared::message& msg, std::chrono::milliseconds timeout) override;
+  bool carries_envelopes() const override {
+    return true;
+  }
+  void deliver_to(std::function<void(shared::envelope)> sink) override;
 
   /** @brief Close the endpoint and wake blocked waiters. */
   void shutdown() override;
@@ -78,6 +87,9 @@ class memory_server_connection : public server_connection_iface {
    */
   bool receive(bison::buffer& frame, std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) override;
 
+  void send_message(shared::message msg) override;
+  bool receive_message(shared::message& msg, std::chrono::milliseconds timeout) override;
+
   /** @brief Mark the connection as closed and notify waiters. */
   void close() override;
 
@@ -99,6 +111,10 @@ class memory_server_transport : public server_transport_iface {
 
   /** @brief Start listening for in-process connection requests. */
   void start(bison::dynamic params) override;
+
+  bool carries_envelopes() const override {
+    return true;
+  }
 
   /** @brief Create a client endpoint connected to this server transport. */
   memory_client_transport connect();

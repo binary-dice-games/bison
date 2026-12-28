@@ -87,11 +87,15 @@ class bridge : public server {
    * @param upstream_transport      Upstream client transport (owned).
    * @param upstream_params         Optional parameters forwarded to
    *                                `upstream_client_.connect()`.
+   * @param downstream_serializer  Message format towards the clients.
+   * @param upstream_serializer    Message format towards the upstream server.
    */
   bridge(
       transport::server_transport_iface& downstream_transport,
       std::unique_ptr<transport::client_transport_iface> upstream_transport,
-      bison::dynamic upstream_params = {});
+      bison::dynamic upstream_params = {},
+      shared::serializer_ptr downstream_serializer = shared::default_serializer(),
+      shared::serializer_ptr upstream_serializer = shared::default_serializer());
 
   /**
    * @brief Construct with an owned downstream transport and an owned upstream
@@ -101,11 +105,15 @@ class bridge : public server {
    * @param upstream_transport    Upstream client transport (owned).
    * @param upstream_params       Optional parameters forwarded to
    *                              `upstream_client_.connect()`.
+   * @param downstream_serializer  Message format towards the clients.
+   * @param upstream_serializer    Message format towards the upstream server.
    */
   bridge(
       std::unique_ptr<transport::server_transport_iface> downstream_transport,
       std::unique_ptr<transport::client_transport_iface> upstream_transport,
-      bison::dynamic upstream_params = {});
+      bison::dynamic upstream_params = {},
+      shared::serializer_ptr downstream_serializer = shared::default_serializer(),
+      shared::serializer_ptr upstream_serializer = shared::default_serializer());
 
   ~bridge();
 

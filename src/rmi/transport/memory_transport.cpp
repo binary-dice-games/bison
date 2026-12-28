@@ -7,6 +7,33 @@
 
 namespace bdg::bison::rmi::transport {
 
+namespace {
+
+using message_queue = bison::synchronized<std::queue<shared::message>>;
+
+void push(message_queue& queue, shared::message message) {
+  queue.withWLock([&](auto& q) { q.push(std::move(message)); });
+  queue.notify_one();
+}
+
+bool pop(
+    message_queue& queue,
+    const std::atomic<bool>& closed,
+    shared::message& message,
+    std::chrono::milliseconds timeout) {
+  if (!queue.wait_for(timeout, [&](auto& q) { return !q.empty() || closed.load(); }))
+    return false;
+  return queue.withWLock([&](auto& q) -> bool {
+    if (q.empty())
+      return false;
+    message = std::move(q.front());
+    q.pop();
+    return true;
+  });
+}
+
+} // namespace
+
 // memory_client_transport
 /** @copydoc
  * bdg::bison::rmi::transport::memory_client_transport::memory_client_transport
@@ -20,32 +47,39 @@ void memory_client_transport::open(bison::dynamic /*params*/) {}
 
 /** @copydoc bdg::bison::rmi::transport::memory_client_transport::send */
 void memory_client_transport::send(bison::buffer frame) {
-  ch_->c2s.withWLock([&](auto& q) { q.push(std::move(frame)); });
-  ch_->c2s.notify_one();
+  push(ch_->c2s, std::move(frame));
 }
 
 /** @copydoc bdg::bison::rmi::transport::memory_client_transport::receive */
-bool memory_client_transport::receive(
-    bison::buffer& frame,
-    std::chrono::milliseconds timeout) {
-  if (!ch_->s2c.wait_for(timeout, [this](auto& q) {
-        return !q.empty() || ch_->closed.load();
-      }))
+bool memory_client_transport::receive(bison::buffer& frame, std::chrono::milliseconds timeout) {
+  shared::message msg;
+  if (!pop(ch_->s2c, ch_->closed, msg, timeout))
     return false;
-  return ch_->s2c.withWLock([&](auto& q) -> bool {
-    if (q.empty())
-      return false;
-    frame = std::move(q.front());
-    q.pop();
-    return true;
-  });
+  frame = std::get<bison::buffer>(std::move(msg));
+  return true;
+}
+
+/** @copydoc bdg::bison::rmi::transport::memory_client_transport::send_message */
+void memory_client_transport::send_message(shared::message msg) {
+  push(ch_->c2s, std::move(msg));
+}
+
+/** @copydoc bdg::bison::rmi::transport::memory_client_transport::receive_message */
+bool memory_client_transport::receive_message(shared::message& msg, std::chrono::milliseconds timeout) {
+  return pop(ch_->s2c, ch_->closed, msg, timeout);
 }
 
 /** @copydoc bdg::bison::rmi::transport::memory_client_transport::shutdown */
 void memory_client_transport::shutdown() {
+  *ch_->client_sink.wlock() = nullptr;
   ch_->closed.store(true);
   ch_->c2s.notify_all();
   ch_->s2c.notify_all();
+}
+
+/** @copydoc bdg::bison::rmi::transport::memory_client_transport::deliver_to */
+void memory_client_transport::deliver_to(std::function<void(shared::envelope)> sink) {
+  *ch_->client_sink.wlock() = std::move(sink);
 }
 
 // memory_server_connection
@@ -58,25 +92,32 @@ memory_server_connection::memory_server_connection(
 
 /** @copydoc bdg::bison::rmi::transport::memory_server_connection::send */
 void memory_server_connection::send(bison::buffer frame) {
-  ch_->s2c.withWLock([&](auto& q) { q.push(std::move(frame)); });
-  ch_->s2c.notify_one();
+  push(ch_->s2c, std::move(frame));
 }
 
 /** @copydoc bdg::bison::rmi::transport::memory_server_connection::receive */
-bool memory_server_connection::receive(
-    bison::buffer& frame,
-    std::chrono::milliseconds timeout) {
-  if (!ch_->c2s.wait_for(timeout, [this](auto& q) {
-        return !q.empty() || ch_->closed.load();
-      }))
+bool memory_server_connection::receive(bison::buffer& frame, std::chrono::milliseconds timeout) {
+  shared::message msg;
+  if (!pop(ch_->c2s, ch_->closed, msg, timeout))
     return false;
-  return ch_->c2s.withWLock([&](auto& q) -> bool {
-    if (q.empty())
-      return false;
-    frame = std::move(q.front());
-    q.pop();
-    return true;
-  });
+  frame = std::get<bison::buffer>(std::move(msg));
+  return true;
+}
+
+/** @copydoc bdg::bison::rmi::transport::memory_server_connection::send_message */
+void memory_server_connection::send_message(shared::message msg) {
+  if (auto* env = std::get_if<shared::envelope>(&msg)) {
+    if (auto sink = ch_->client_sink.rlock(); *sink) {
+      (*sink)(std::move(*env));
+      return;
+    }
+  }
+  push(ch_->s2c, std::move(msg));
+}
+
+/** @copydoc bdg::bison::rmi::transport::memory_server_connection::receive_message */
+bool memory_server_connection::receive_message(shared::message& msg, std::chrono::milliseconds timeout) {
+  return pop(ch_->c2s, ch_->closed, msg, timeout);
 }
 
 /** @copydoc bdg::bison::rmi::transport::memory_server_connection::close */

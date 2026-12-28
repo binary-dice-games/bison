@@ -31,7 +31,35 @@ class standalone;
  * `standalone` is also thread-safe for concurrent proxy operations
  * (all requests are serialized through a background worker thread).
  */
+/**
+ * @brief How a finished request is handed to whoever waits for it.
+ *
+ * Exactly one of the two is called, on the backend's receiving thread, so
+ * neither may block or issue an RPC.
+ */
+struct completion {
+  std::function<void(bison::dynamic)> done;
+  std::function<void(std::exception_ptr)> failed;
+};
+
+/** @brief A completion that resolves @p promise with `map(response)`. */
+template <typename T, typename Map>
+completion resolve_with(std::shared_ptr<std::promise<T>> promise, Map map) {
+  return {
+      [promise, map = std::move(map)](bison::dynamic response) {
+        try {
+          promise->set_value(map(std::move(response)));
+        } catch (...) {
+          promise->set_exception(std::current_exception());
+        }
+      },
+      [promise](std::exception_ptr e) { promise->set_exception(e); }};
+}
+
 struct proxy_backend {
+  /** @brief Send a request and report its response through @p done. */
+  virtual void send_request(bison::key_t op, bison::key_t object_id, bison::dynamic payload, completion done) = 0;
+
   /**
    * @brief Send a protocol operation to the backend and return a future result.
    *
@@ -57,7 +85,7 @@ struct proxy_backend {
   /**
    * @brief Tear down bookkeeping for a remote/in-process object: unregister
    * its event handlers and destroy it (sending `OP_DESTROY` for a networked
-   * `client`; direct in-process teardown for `standalone`).
+   * `client`).
    *
    * This is the single, backend-agnostic entry point `proxy::dynamic::destroy()`
    * calls -- `client::destroy(proxy::dynamic&&)` / `standalone::destroy(proxy::dynamic&&)`
@@ -95,7 +123,6 @@ namespace proxy {
  */
 class dynamic {
   friend class bdg::bison::rmi::client;
-  friend class bdg::bison::rmi::standalone;
 
  public:
   dynamic(const dynamic&) = delete;

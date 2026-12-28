@@ -159,6 +159,8 @@ The RMI subsystem lets a client invoke methods and read/write fields on objects 
 
 **Transports:** `socket_*_transport` (TCP), `tls_socket_*_transport` (TLS-secured TCP, server-authenticated by default with optional mutual TLS — see [docs/tls.md](docs/tls.md)), `named_pipe_*_transport` (named pipe / Unix domain socket), `memory_*_transport` (in-process queues), `stream_*_transport` (any `std::iostream`, e.g. stdin/stdout), and `term_*_transport` (`--transport=term`, an interactive terminal hop framed as OSC-99 for ConPTY-safe relaying). `rmi::standalone` combines client and server in-process with no serialization overhead.
 
+**Serializers:** client, server and bridge take an optional serializer after the transport. The default is the bison wire format; pass `rmi::shared::null_serializer` to both ends of a `memory_*_transport` to skip encoding.
+
 **Server** — register classes, then listen:
 
 ```cpp

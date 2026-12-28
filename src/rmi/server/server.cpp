@@ -231,6 +231,8 @@ server::~server() {
 /** @copydoc bdg::bison::rmi::server::listen */
 void server::listen(bison::dynamic params, auth_module_ptr auth_module) {
   shared::register_all_schemas();
+  if (serializer_->in_process_only() && !transport_->carries_envelopes())
+    throw std::invalid_argument("This serializer needs an in-process transport");
   auth_module_ = std::move(auth_module);
   running_.store(true);
   transport_.get()->start(std::move(params));
@@ -245,6 +247,8 @@ void server::listen(bison::dynamic params, auth_module_ptr auth_module) {
   // kMaxEmscriptenDispatchWorkers in server.hpp.
   worker_count = std::min(worker_count, kMaxEmscriptenDispatchWorkers);
 #endif
+  if (max_dispatch_workers_ > 0)
+    worker_count = std::min(worker_count, max_dispatch_workers_);
   dispatch_workers_.reserve(worker_count);
   for (size_t i = 0; i < worker_count; ++i)
     dispatch_workers_.push_back(std::make_unique<dispatch_worker_state>());
@@ -300,6 +304,12 @@ bool server::is_capture_active_now() const {
  * joined, every session has been torn down exactly once.
  */
 void server::join_workers() {
+  // Take each lock once so that no worker misses running_ turning false
+  // between checking it and going to sleep.
+  for (auto& w : dispatch_workers_) {
+    w->sessions.withWLock([](auto&) {});
+    w->sessions.notify_all();
+  }
   for (auto& w : dispatch_workers_)
     if (w->thread.joinable())
       w->thread.join();
@@ -339,7 +349,8 @@ void server::start_session(std::unique_ptr<transport::server_connection_iface> c
   auto* raw_conn = conn.get();
   {
     auto lp = slot->ctx_holder->wlock();
-    (*lp)->emit_event = [raw_conn](bison::key_t oid, bison::key_t name, bison::dynamic params) {
+    (*lp)->emit_event = [raw_conn, serializer = serializer_](
+                            bison::key_t oid, bison::key_t name, bison::dynamic params) {
       bison::dynamic ev_payload;
       ev_payload[FIELD_NAME] = name;
       ev_payload[FIELD_PARAMS] = bison::dynamic_ptr{std::move(params)};
@@ -349,8 +360,7 @@ void server::start_session(std::unique_ptr<transport::server_connection_iface> c
       event_env.object_id = oid;
       event_env.oneway = true;
       event_env.payload = std::move(ev_payload);
-      auto frame = event_env.encode();
-      raw_conn->send(std::move(frame));
+      raw_conn->send_message(serializer->pack(std::move(event_env)));
     };
   }
   slot->conn = std::move(conn);
@@ -362,7 +372,9 @@ void server::start_session(std::unique_ptr<transport::server_connection_iface> c
     on_session_created(**lp);
   }
 
-  dispatch_workers_[worker_index]->sessions.withWLock([&](auto& v) { v.push_back(std::move(slot)); });
+  auto& sessions = dispatch_workers_[worker_index]->sessions;
+  sessions.withWLock([&](auto& v) { v.push_back(std::move(slot)); });
+  sessions.notify_one();
 }
 
 // ── Dispatch worker
@@ -384,10 +396,12 @@ void server::dispatch_worker(size_t worker_index) {
     w.sessions.withRLock([&](auto& v) { current = v; });
 
     if (current.empty()) {
-      std::this_thread::sleep_for(kDispatchPollTimeout);
+      w.sessions.wait([&](auto& v) { return !v.empty() || !running_.load(std::memory_order_acquire); });
       continue;
     }
 
+    // Nobody waits behind the only session of a worker.
+    const auto timeout = current.size() == 1 ? kSoleSessionPollTimeout : kDispatchPollTimeout;
     std::vector<std::shared_ptr<session_slot>> closed;
     for (auto& slot : current) {
       if (!running_.load(std::memory_order_acquire))
@@ -396,7 +410,7 @@ void server::dispatch_worker(size_t worker_index) {
         closed.push_back(slot);
         continue;
       }
-      service_session(*slot);
+      service_session(*slot, timeout);
       if (slot->conn->is_closed())
         closed.push_back(slot);
     }
@@ -427,14 +441,13 @@ void server::dispatch_worker(size_t worker_index) {
  * @brief Try to receive and dispatch one frame for @p slot; a no-op if
  *        nothing arrived within `kDispatchPollTimeout`.
  */
-void server::service_session(session_slot& slot) {
-  bison::buffer frame;
-  if (!slot.conn->receive(frame, kDispatchPollTimeout))
-    return;
-
+void server::service_session(session_slot& slot, std::chrono::milliseconds timeout) {
   shared::envelope env;
   try {
-    env = shared::envelope::decode(frame);
+    shared::message msg;
+    if (!slot.conn->receive_message(msg, timeout))
+      return;
+    env = shared::to_envelope(*serializer_, std::move(msg));
   } catch (const std::exception& e) {
     try {
       bison::dynamic error_payload{CLASS_ERROR};
@@ -446,8 +459,7 @@ void server::service_session(session_slot& slot) {
       frame_err_env.op = OP_CONNECT;
       frame_err_env.oneway = false;
       frame_err_env.error = std::move(error_payload);
-      auto frame_err = frame_err_env.encode();
-      slot.conn->send(std::move(frame_err));
+      slot.conn->send_message(serializer_->pack(std::move(frame_err_env)));
     } catch (...) {
     }
     return;
@@ -455,17 +467,32 @@ void server::service_session(session_slot& slot) {
 
   auto lp = slot.ctx_holder->wlock();
   context& ctx = **lp;
+  std::optional<shared::message> response;
+  ctx.held_response = &response;
   on_before_dispatch(ctx);
   try {
     handle_request(ctx, env, *slot.conn);
-    on_after_dispatch(ctx, env.op);
   } catch (const std::exception& e) {
-    on_after_dispatch(ctx, env.op);
     try {
       send_error(ctx, *slot.conn, env, env.op, ERR_INVALID_REQUEST, e.what());
     } catch (...) {
     }
   }
+  on_after_dispatch(ctx, env.op);
+  ctx.held_response = nullptr;
+  if (response) {
+    try {
+      slot.conn->send_message(std::move(*response));
+    } catch (...) {
+    } // the connection is gone; the next receive notices
+  }
+}
+
+void server::respond(context& ctx, transport::server_connection_iface& conn, shared::message msg) {
+  if (ctx.held_response)
+    *ctx.held_response = std::move(msg);
+  else
+    conn.send_message(std::move(msg));
 }
 
 /**
@@ -515,9 +542,9 @@ void server::send_response(
   response_env.object_id = env.object_id;
   response_env.oneway = false;
   response_env.payload = std::move(payload);
-  conn.send(response_env.encode());
   if (trace_lines_)
     on_response_trace(ctx, env, op, false, bison::key_t{0u}, response_env.payload);
+  respond(ctx, conn, serializer_->pack(std::move(response_env)));
 }
 
 /**
@@ -541,7 +568,7 @@ void server::send_error(
   response_env.object_id = env.object_id;
   response_env.oneway = false;
   response_env.error = std::move(error_payload);
-  conn.send(response_env.encode());
+  respond(ctx, conn, serializer_->pack(std::move(response_env)));
   if (trace_lines_)
     on_response_trace(ctx, env, op, true, code, bison::dynamic{});
 }
@@ -821,12 +848,11 @@ void server::handle_set(context& ctx, const shared::envelope& env, transport::se
   }
   auto& obj = *it->second;
 
-  // NAMESPACE must never be copied from a patch -- see the identical
-  // exclusion in standalone::handle_set() for the full explanation: a
-  // __setter hook probing patch.findField<T>() for an optional field can
-  // miss and cause resolveNamespace() to cache a spurious __namespace=0
-  // onto `patch`, which would otherwise overwrite the target object's
-  // real namespace here and break its method resolution.
+  // NAMESPACE must never be copied from a patch: a __setter hook probing
+  // patch.findField<T>() for an optional field can miss and cause
+  // resolveNamespace() to cache a spurious __namespace=0 onto `patch`, which
+  // would otherwise overwrite the target object's real namespace here and
+  // break its method resolution.
   auto apply_patch = [&obj](const bison::dynamic& patch) {
     patch.forEach([&obj](bison::key_t k, const bison::field& v) {
       if (k != bison::dynamic::CLASS && k != bison::dynamic::PARENT && k != bison::dynamic::NAMESPACE)
@@ -924,6 +950,9 @@ void server::handle_call(context& ctx, const shared::envelope& env, transport::s
 
   try {
     bison::dynamic res = obj.call(method_name, args);
+    // Free the arguments before the caller wakes up: their memory comes from
+    // the caller's malloc arena, and it is about to allocate from it again.
+    args = bison::dynamic{};
     if (!oneway)
       send_response(ctx, conn, env, OP_CALL, std::move(res));
   } catch (const std::exception& e) {

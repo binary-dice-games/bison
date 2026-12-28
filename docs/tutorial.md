@@ -367,8 +367,8 @@ fields on objects that live on a server, over a transport of your choice
 (TCP, named pipe, in-memory, stdio, or an interactive terminal hop — see the
 "RMI" section of the [README](../README.md)). The easiest way to try it
 without spinning up two processes is `rmi::standalone`, which runs
-client and server logic in-process with no transport or serialization at
-all — the same proxy API you'd use with a real `rmi::client`:
+a client and its server in-process without encoding any message — the same
+proxy API you'd use with a real `rmi::client`:
 
 ```cpp
 #include "src/rmi/rmi.hpp"
