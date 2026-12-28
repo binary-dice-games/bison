@@ -1684,7 +1684,7 @@ class dynamic {
     auto ancestor = parent;
     auto it = col.find(parent);
     while (it != col.end() && ancestor != name) {
-      ancestor = it->second->as<key_t>(PARENT);
+      ancestor = it->second->parent_key();
       it = col.find(ancestor);
     }
 
@@ -1766,7 +1766,7 @@ class dynamic {
             fields_.insert(std::make_pair(name, std::move(inherited)));
             break;
           }
-          itClass = col.find(klass->as<key_t>(PARENT));
+          itClass = col.find(klass->parent_key());
         }
       }
     }
@@ -1860,7 +1860,7 @@ class dynamic {
             methods_.insert(std::make_pair(name, itMethod->second));
             break;
           }
-          itClass = col.find(klass->as<key_t>(PARENT));
+          itClass = col.find(klass->parent_key());
         }
       }
     }
@@ -1890,7 +1890,7 @@ class dynamic {
     auto klass = as<key_t>(CLASS);
     auto it = col.find(klass);
     while (it != col.end() && klass != name) {
-      klass = it->second->as<key_t>(PARENT);
+      klass = it->second->parent_key();
       it = col.find(klass);
     }
 
@@ -1968,6 +1968,13 @@ class dynamic {
   mutable std::uint32_t missing_revision_ = 0;
   mutable std::shared_ptr<userdata> userdata_;
   factory_fn factory_; // set once by the factory-aware addClass; empty → plain-dynamic fallback
+
+  /// @brief Parent class of a registered prototype. Does not touch the lookup
+  /// index: threads that share a prototype hold only the registry's read lock.
+  key_t parent_key() const {
+    auto it = fields_.find(PARENT);
+    return it != fields_.end() ? it->second.get_as<key_t>() : key_t{0U};
+  }
 
   /// @brief Record that @p name is stored at @p f, replacing a confirmed miss.
   void remember_field(key_t name, field& f) const {
@@ -2180,7 +2187,7 @@ inline dynamic dynamic::deserializeWithSchema(stream_deserializer& in) {
     for (const auto& kv : it->second->fields_) {
       dyn.fields_[kv.first] = field::deserialize(in);
     }
-    klass = it->second->as<key_t>(PARENT);
+    klass = it->second->parent_key();
     it = col.find(klass);
   }
 
@@ -2285,7 +2292,7 @@ inline void dynamic::serializeWithSchema(buffer_serializer& out) const {
         kv.second.serialize(out);
       }
     }
-    klass = it->second->as<key_t>(PARENT);
+    klass = it->second->parent_key();
     it = col.find(klass);
   }
 }
@@ -2329,7 +2336,7 @@ inline dynamic dynamic::deserializeWithSchema(buffer_deserializer& in) {
     for (const auto& kv : it->second->fields_) {
       dyn.fields_[kv.first] = field::deserialize(in);
     }
-    klass = it->second->as<key_t>(PARENT);
+    klass = it->second->parent_key();
     it = col.find(klass);
   }
 
