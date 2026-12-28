@@ -47,7 +47,8 @@ static std::string native_pipe_name(const std::string& path) {
 /** @brief Connection-state bundle; one instance per open connection. */
 struct named_pipe_conn {
   std::unique_ptr<pipe_conn_state> cs;
-  bool closed{false};
+  /// Set by one thread while others send and receive.
+  std::atomic<bool> closed{false};
 };
 
 // ── named_pipe_server_state ────────────────────────────────────────────────────
@@ -148,9 +149,8 @@ bool named_pipe_server_connection::receive(bison::buffer& frame, std::chrono::mi
 }
 
 void named_pipe_server_connection::close() {
-  if (!conn_ || conn_->closed)
+  if (!conn_ || conn_->closed.exchange(true))
     return;
-  conn_->closed = true;
   conn_->cs->stop();
 }
 
@@ -227,9 +227,8 @@ bool named_pipe_client_transport::receive(bison::buffer& frame, std::chrono::mil
 }
 
 void named_pipe_client_transport::shutdown() {
-  if (!conn_ || conn_->closed)
+  if (!conn_ || conn_->closed.exchange(true))
     return;
-  conn_->closed = true;
   conn_->cs->stop();
 }
 

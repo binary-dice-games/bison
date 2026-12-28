@@ -34,10 +34,14 @@ profiler_service::~profiler_service() {
 
 void profiler_service::append_to_file(const bison::buffer& encoded_batch) {
   auto lp = state_.wlock();
-  if (!lp->file.is_open())
+  write_block(*lp, encoded_batch);
+}
+
+void profiler_service::write_block(state& s, const std::vector<uint8_t>& bytes) {
+  if (!s.file.is_open())
     return;
-  lp->file.write(reinterpret_cast<const char*>(encoded_batch.data()), static_cast<std::streamsize>(encoded_batch.size()));
-  lp->file.flush();
+  s.file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  s.file.flush();
 }
 
 bool profiler_service::enqueue_trace_block(std::vector<uint8_t> bytes) {
@@ -65,6 +69,9 @@ void profiler_service::writer_loop() {
 
 void profiler_service::write_pending_blocks() {
   for (;;) {
+    // Held from taking a block until it is written: otherwise stop_capture()
+    // could find the queue empty and close the file in between.
+    auto state_lock = state_.wlock();
     std::vector<uint8_t> block;
     {
       auto lp = pending_blocks_.wlock();
@@ -73,7 +80,7 @@ void profiler_service::write_pending_blocks() {
       block = std::move(lp->front());
       lp->pop_front();
     }
-    append_to_file(block);
+    write_block(*state_lock, block);
   }
 }
 

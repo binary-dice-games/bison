@@ -3,6 +3,7 @@
 // server/client integration test over memory_server_transport.
 
 #include "src/rmi/rmi.hpp"
+#include "src/rmi/server/profiler_service.hpp"
 
 #include <gtest/gtest.h>
 
@@ -363,55 +364,40 @@ TEST_F(RmiProfilerE2E, StopCaptureDrainsQueuedBlocksBeforeClosingFile) {
   EXPECT_EQ(std::filesystem::file_size(trace_path), static_cast<uintmax_t>(accepted) * sizeof(kPayload));
 }
 
-TEST_F(RmiProfilerE2E, SubmitTraceBlockDropsExcessBlocksUnderQueuePressure) {
-  auto c = make_client();
-  c.connect();
-  auto proxy = c.instantiate(NS_BISON, CLASS_PROFILER).get();
-
-  dynamic start_resp = proxy.call(METHOD_START_CAPTURE, dynamic{}).get();
+// Calls the service directly: over RPC, whether the flood outpaces the writer
+// depends on how fast the machine serves requests.
+TEST(ProfilerService, SubmitTraceBlockDropsExcessBlocksUnderQueuePressure) {
+  clearClassRegistry();
+  scoped_temp_dir temp_dir;
+  auto service = register_profiler_class(temp_dir.path());
+  service->begin_profiling_session();
+  dynamic start_resp = service->start_capture("");
   ASSERT_TRUE(start_resp.as<bool>(FIELD_PROFILER_OK));
   const std::string trace_path = start_resp.as<std::string>(FIELD_PROFILER_PATH);
 
-  // Flood far more blocks than the queue can hold (profiler_service's
-  // kMaxQueuedTraceBlocks is 256) without waiting on any individual
-  // response, so they pile up in the server's pending queue faster than
-  // the below-normal-priority writer thread can write+flush them to disk.
-  constexpr int kBlocks = 20000;
-  constexpr uint8_t kPayload[3] = {1, 2, 3};
-  std::vector<std::future<dynamic>> submit_futures;
-  submit_futures.reserve(kBlocks);
-  for (int i = 0; i < kBlocks; ++i) {
-    dynamic params;
-    params[FIELD_PROFILER_BYTES] = std::vector<uint8_t>(kPayload, kPayload + sizeof(kPayload));
-    params[FIELD_PROFILER_SEQUENCE_ID] = int32_t{1};
-    submit_futures.push_back(proxy.call(METHOD_SUBMIT_TRACE_BLOCK, std::move(params)));
-  }
-
+  // Far more than the queue holds (kMaxQueuedTraceBlocks is 256), each big
+  // enough that writing it takes longer than queueing it.
+  constexpr int kBlocks = 5000;
+  const std::vector<uint8_t> payload(16 * 1024, 7);
   int accepted = 0, rejected = 0;
-  for (auto& f : submit_futures) {
-    dynamic resp = f.get();
+  for (int i = 0; i < kBlocks; ++i) {
+    dynamic resp = service->submit_trace_block(payload, 1);
     // Capture must never be reported inactive just because a block was
     // dropped -- dropping is a queue-capacity decision, not a state change.
     EXPECT_TRUE(resp.as<bool>(FIELD_PROFILER_ACTIVE));
-    if (resp.as<bool>(FIELD_PROFILER_ACCEPTED))
-      ++accepted;
-    else
-      ++rejected;
+    ++(resp.as<bool>(FIELD_PROFILER_ACCEPTED) ? accepted : rejected);
   }
-  EXPECT_EQ(accepted + rejected, kBlocks);
   EXPECT_GT(rejected, 0) << "expected queue pressure to drop at least one block";
   EXPECT_GT(accepted, 0);
 
-  dynamic stop_resp = proxy.call(METHOD_STOP_CAPTURE, dynamic{}).get();
-  EXPECT_TRUE(stop_resp.as<bool>(FIELD_PROFILER_OK));
-
-  c.disconnect();
+  EXPECT_TRUE(service->stop_capture().as<bool>(FIELD_PROFILER_OK));
+  service.reset();
 
   // Every accepted block, and nothing else, must have made it to disk --
   // this also rules out a dropped block being written anyway or an
   // accepted block being written twice.
   ASSERT_TRUE(std::filesystem::exists(trace_path));
-  EXPECT_EQ(std::filesystem::file_size(trace_path), static_cast<uintmax_t>(accepted) * sizeof(kPayload));
+  EXPECT_EQ(std::filesystem::file_size(trace_path), static_cast<uintmax_t>(accepted) * payload.size());
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

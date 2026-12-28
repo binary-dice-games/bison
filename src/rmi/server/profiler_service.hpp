@@ -98,6 +98,8 @@ class profiler_service : public bison::dynamic {
     std::filesystem::path current_path;
   };
 
+  static void write_block(state& s, const std::vector<uint8_t>& bytes);
+
   /**
    * @brief Upper bound on not-yet-written blocks held in `pending_blocks_`.
    *
